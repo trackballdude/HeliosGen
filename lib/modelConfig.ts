@@ -182,6 +182,28 @@ export const IMAGE_MODELS: ImageModel[] = [
     },
   },
   {
+    // kie.ai docs: https://docs.kie.ai/market/google/nano-banana-3
+    // Also supports 8K, background (transparent/opaque), mask_url and video_url,
+    // which the UI does not expose yet.
+    id: "nano-banana-3",
+    apiId: "nano-banana-3",
+    name: "Nano Banana 3",
+    provider: "Google",
+    ratios: ["auto", "1:1", "16:9", "9:16", "4:3", "3:4", "4:5", "5:4", "2:3", "3:2", "21:9", "1:4", "4:1", "1:8", "8:1"],
+    supportsImages: true,
+    maxImages: 14,
+    supportsQuality: true,
+    apiInput: {
+      aspectRatioKey: "aspect_ratio",
+      imageInputKey: "image_input",
+      // No qualityMap: the route's default mapping sends "1K" / "2K" / "4K".
+      qualityKey: "resolution",
+      qualityOptions: ["1k", "2k", "4k"],
+      promptMaxLength: 20000,
+      outputFormat: "jpg",
+    },
+  },
+  {
     id: "nano-banana-2-lite",
     apiId: "nano-banana-2-lite",
     name: "Nano Banana 2 Lite",
