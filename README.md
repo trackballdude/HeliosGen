@@ -143,7 +143,7 @@ You only pay for what you generate.
 
 ## Images
 - GPT Image 2 (OpenAI)
-- Nano Banana / Nano Banana 2 / Nano Banana 2 Lite / Nano Banana Pro (Google)
+- Nano Banana / Nano Banana 2 / Nano Banana 2 Lite / Nano Banana Pro / Nano Banana 3 (Google)
 - Seedream 5.0 Lite / Pro (Seedream)
 - Z-Image (Z-AI)
 - Grok Imagine (X)
