@@ -9,6 +9,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { IMAGE_MODELS, VIDEO_MODELS } from "@/lib/modelConfig";
 import { NODE_TYPES } from "@/lib/workflowSchema";
 import type { ApiKeyScope } from "@/lib/mcp/auth";
+import { ADDABLE_TYPES, EditError, MAX_OPERATIONS, applyOperations, type StoredData } from "@/lib/mcp/editWorkflow";
 
 export interface ToolContext {
   db: SupabaseClient;
@@ -225,6 +226,109 @@ export const TOOLS: ToolDef[] = [
     },
   },
 ];
+
+// ── Edit tools (scope: edit) ─────────────────────────────────────────────────
+
+interface SaveResult { status: "saved" | "conflict" | "missing"; version?: number }
+
+async function saveSpace(db: SupabaseClient, id: string, baseVersion: number, name: string, data: StoredData): Promise<SaveResult> {
+  const { data: res, error } = await db.rpc("save_space", {
+    p_id: id, p_base_version: baseVersion, p_name: name, p_data: data, p_is_public: null,
+  });
+  if (error) throw new Error(error.message);
+  return res as SaveResult;
+}
+
+const staleMessage = (current: number | undefined, base: number) =>
+  `The workflow changed since version ${base} (it's now version ${current ?? "newer"}), ` +
+  `probably edited in the browser. Call get_workflow again and redo the edit on the current version.`;
+
+const OPERATION_HELP =
+  "Operations, applied in order, all or nothing:\n" +
+  `- {"op":"add_node","type":one of ${ADDABLE_TYPES.join("|")},"ref"?:"name to use for it later in this call","label"?,"position"?:{"x","y"},"settings"?:{...}}\n` +
+  '- {"op":"update_node","node":id or ref,"settings"?:{...; null removes a setting},"label"?,"position"?}\n' +
+  '- {"op":"delete_node","node":id or ref} (also removes its connections)\n' +
+  '- {"op":"connect","from":{"node","handle"},"to":{"node","handle"}} (handle null/omitted = the single unnamed output)\n' +
+  '- {"op":"disconnect","connection":id} or {"op":"disconnect","from":{"node"},"to":{"node","handle"?}}\n' +
+  '- {"op":"rename_workflow","name"}\n' +
+  "Handles, data types and editable settings: list_node_types. Models and their options: list_models. " +
+  "Nodes with a generation in progress can't be changed or deleted.";
+
+TOOLS.push(
+  {
+    name: "edit_workflow",
+    title: "Edit workflow",
+    description:
+      "Change a workflow: add, update and delete nodes, connect and disconnect them, rename it. " +
+      "Pass baseVersion = the version from get_workflow; if the workflow changed since, nothing is saved and " +
+      "you should read it again. Open HeliosGen tabs pick the change up within seconds.\n" + OPERATION_HELP,
+    scope: "edit",
+    readOnly: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Workflow id" },
+        baseVersion: { type: "integer", description: "The version you read with get_workflow" },
+        operations: {
+          type: "array", minItems: 1, maxItems: MAX_OPERATIONS,
+          items: { type: "object", properties: { op: { type: "string" } }, required: ["op"] },
+        },
+      },
+      required: ["id", "baseVersion", "operations"],
+      additionalProperties: false,
+    },
+    async run({ db }, args) {
+      const id = requireString(args, "id");
+      const base = args.baseVersion;
+      if (typeof base !== "number" || !Number.isInteger(base) || base < 1) throw new ToolError('"baseVersion" must be the version from get_workflow');
+
+      const { data: row, error } = await db.from("spaces").select("id, name, version, data").eq("id", id).maybeSingle();
+      if (error) throw new Error(error.message);
+      if (!row) throw new ToolError(`No workflow with id "${id}"`);
+      if (Number(row.version) !== base) throw new ToolError(staleMessage(Number(row.version), base));
+
+      let result;
+      try {
+        result = applyOperations(row.name, (row.data ?? {}) as StoredData, args.operations);
+      } catch (e) {
+        if (e instanceof EditError) throw new ToolError(`Nothing was changed. ${e.message}`);
+        throw e;
+      }
+
+      const saved = await saveSpace(db, id, base, result.name, result.data);
+      if (saved.status === "conflict") throw new ToolError(staleMessage(saved.version, base));
+      if (saved.status !== "saved") throw new ToolError(`No workflow with id "${id}"`);
+      return {
+        id,
+        version: saved.version,
+        name: result.name,
+        changes: result.summary,
+        ...(Object.keys(result.created).length ? { createdNodes: result.created } : {}),
+      };
+    },
+  },
+  {
+    name: "create_workflow",
+    title: "Create workflow",
+    description: "Create a new, empty workflow. Returns its id and version, for edit_workflow.",
+    scope: "edit",
+    readOnly: false,
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string", description: "Workflow name" } },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    async run({ db }, args) {
+      const name = requireString(args, "name").slice(0, 200);
+      const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      const now = Date.now();
+      const saved = await saveSpace(db, id, 0, name, { nodes: [], edges: [], nodeCounters: {}, createdAt: now, updatedAt: now });
+      if (saved.status !== "saved") throw new Error(`create_workflow: unexpected save result ${saved.status}`);
+      return { id, name, version: saved.version };
+    },
+  },
+);
 
 export function toolsForScopes(scopes: ApiKeyScope[]): ToolDef[] {
   return TOOLS.filter((t) => scopes.includes(t.scope));

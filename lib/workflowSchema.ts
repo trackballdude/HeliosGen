@@ -159,6 +159,18 @@ export const NODE_TYPES: NodeTypeSpec[] = [
   },
 ];
 
+/** Human-readable label for each node type, including the counter */
+export function getNodeLabel(type: string, n: number): string {
+  if (type === "assistantNode") return "ASSISTANT";
+  const map: Record<string, string> = {
+    promptNode:          `Text #${n}`,
+    imageInputNode:      `Image #${n}`,
+    generateNode:        `Image Generator #${n}`,
+    videoGeneratorNode:  `Video Generator #${n}`,
+  };
+  return map[type] ?? `Node #${n}`;
+}
+
 export function getNodeTypeSpec(type: string | undefined): NodeTypeSpec | undefined {
   return NODE_TYPES.find((t) => t.type === type);
 }
