@@ -173,6 +173,8 @@ interface WorkflowStore {
   // ── Spaces
   spaces:        Space[];
   activeSpaceId: string;
+  /** Ids of spaces the user deleted that haven't been deleted on the server yet. */
+  deletedSpaceIds: string[];
 
   // ── Live state (mirrors the active space; kept in sync on every mutation)
   nodes:        Node<NodeData>[];
@@ -193,6 +195,8 @@ interface WorkflowStore {
   switchSpace:    (id: string)   => void;
   renameSpace:    (id: string, name: string) => void;
   deleteSpace:    (id: string)   => void;
+  /** Called by the sync once these deletions are confirmed by the server. */
+  ackDeletedSpaces: (ids: string[]) => void;
   duplicateSpace: (id: string)   => void;
   setSpacePublic: (id: string, isPublic: boolean) => void;
 
@@ -251,6 +255,7 @@ export const useWorkflowStore = create<WorkflowStore>()(
       return {
         spaces:        [defaultSpace],
         activeSpaceId: defaultSpace.id,
+        deletedSpaceIds: [],
 
         nodes:        [],
         edges:        [],
@@ -346,16 +351,23 @@ export const useWorkflowStore = create<WorkflowStore>()(
           set((s) => {
             if (s.spaces.length <= 1) return {}; // must have at least one
             const remaining = s.spaces.filter((sp) => sp.id !== id);
-            if (s.activeSpaceId !== id) return { spaces: remaining };
+            // Deletions are recorded explicitly so the sync deletes exactly this
+            // space on the server — never "everything not in my local list".
+            const deletedSpaceIds = s.deletedSpaceIds.includes(id) ? s.deletedSpaceIds : [...s.deletedSpaceIds, id];
+            if (s.activeSpaceId !== id) return { spaces: remaining, deletedSpaceIds };
             const next = remaining[0];
             return {
               spaces:        remaining,
+              deletedSpaceIds,
               activeSpaceId: next.id,
               nodes:         next.nodes,
               edges:         next.edges,
               nodeCounters:  next.nodeCounters,
             };
           }),
+
+        ackDeletedSpaces: (ids) =>
+          set((s) => ({ deletedSpaceIds: s.deletedSpaceIds.filter((id) => !ids.includes(id)) })),
 
         duplicateSpace: (id) =>
           set((s) => {
@@ -689,6 +701,7 @@ export const useWorkflowStore = create<WorkflowStore>()(
           set({
             spaces:        [fresh],
             activeSpaceId: fresh.id,
+            deletedSpaceIds: [],
             nodes:         [],
             edges:         [],
             nodeCounters:  {},
@@ -744,6 +757,7 @@ export const useWorkflowStore = create<WorkflowStore>()(
           })),
         })),
         activeSpaceId: s.activeSpaceId,
+        deletedSpaceIds: s.deletedSpaceIds,
         // Also persist the live copies so a page refresh rehydrates correctly
         nodes: s.nodes.map((n) => ({
           ...n,
@@ -767,6 +781,10 @@ export const useWorkflowStore = create<WorkflowStore>()(
         // Ensure lastNodeSize exists for old stored data
         if (!state.lastNodeSize) {
           state.lastNodeSize = {};
+        }
+        // Ensure deletedSpaceIds exists for old stored data
+        if (!state.deletedSpaceIds) {
+          state.deletedSpaceIds = [];
         }
         // If there are no spaces (old format), migrate
         if (!state.spaces || state.spaces.length === 0) {

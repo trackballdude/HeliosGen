@@ -8,6 +8,35 @@ const DEBOUNCE_MS  = 1_500; // continuous edits (drag frames, typing): coalesce
 const IMMEDIATE_MS = 250;   // discrete edits (add/delete/connect/resize-end): near-instant, still coalesces a burst
 const GUEST = process.env.NEXT_PUBLIC_GUEST_MODE === "true";
 
+// Baseline owner key for guest mode (single local user).
+const GUEST_OWNER = "guest";
+
+/** Nodes as stored: base64 `inputImage` previews are stripped (only durable URLs survive). */
+function stripNodes(nodes: Space["nodes"]) {
+  return nodes.map((n) => ({ ...n, data: { ...n.data, inputImage: undefined } }));
+}
+
+/** The row payload stored for a workflow (everything except id/user_id). */
+function spacePayload(sp: Space) {
+  return {
+    name:      sp.name,
+    is_public: sp.isPublic ?? false,
+    data: {
+      nodes:        stripNodes(sp.nodes),
+      edges:        sp.edges,
+      nodeCounters: sp.nodeCounters,
+      viewport:     sp.viewport,
+      createdAt:    sp.createdAt,
+      updatedAt:    sp.updatedAt ?? sp.createdAt,
+    },
+  };
+}
+
+/** Comparable snapshot of what the server holds for a workflow. */
+function serializeSpace(sp: Space): string {
+  return JSON.stringify(spacePayload(sp));
+}
+
 export type SyncStatus = "idle" | "syncing" | "synced" | "error";
 
 export { requestWorkflowSync };
@@ -47,138 +76,179 @@ export function useSpaceSync() {
     return unsub;
   }, [hydrated]);
 
+  // ── Per-workflow change tracking ─────────────────────────────────────────────
+  // Each save sends only the workflows that changed since they were last saved,
+  // plus the ids the user explicitly deleted. Workflows this tab didn't touch are
+  // never written, so another tab, device or the MCP endpoint can edit them safely.
+  //
+  // `savedRef` holds, per workflow id, the serialized payload the server is known
+  // to have. `savedObjRef` remembers which store object that payload was computed
+  // from: the store updates immutably, so an unchanged object skips serializing.
+  const savedRef      = useRef<Map<string, string>>(new Map());
+  const savedObjRef   = useRef<Map<string, Space>>(new Map());
+  // Whose workflows the baseline above describes. Saving is blocked until the
+  // first load succeeds, so a stale local copy can't overwrite newer server data.
+  const loadedForRef  = useRef<string | null>(null);
+
+  const seedBaseline = (owner: string, serverSpaces: Space[]) => {
+    savedRef.current    = new Map(serverSpaces.map((sp) => [sp.id, serializeSpace(sp)]));
+    savedObjRef.current = new Map();
+    loadedForRef.current = owner;
+  };
+
+  // ── Load from the server; returns false if it couldn't be loaded ────────────
+  const load = useCallback(async (): Promise<boolean> => {
+    if (GUEST) {
+      try {
+        const res = await fetch("/api/guest-spaces");
+        if (!res.ok) return false;
+        const { spaces: dbSpaces } = (await res.json()) as { spaces: Space[] };
+        if (dbSpaces?.length) loadSpacesFromDB(dbSpaces);
+        seedBaseline(GUEST_OWNER, dbSpaces ?? []);
+        const now = new Date();
+        lastSyncedRef.current = now.getTime();
+        setLastSyncedAt(now);
+        setStatus("synced");
+        return true;
+      } catch {
+        return false; /* keep local state */
+      }
+    }
+
+    const supabase = createClient();
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session) return false;
+
+    const { data, error } = await supabase
+      .from("spaces")
+      .select("id, name, data, is_public, created_at")
+      .eq("user_id", session.user.id)
+      .order("created_at", { ascending: true });
+
+    if (error) {
+      console.error("[SpaceSync] DB load failed:", error.message);
+      return false;
+    }
+
+    const dbSpaces: Space[] = (data ?? []).map((row) => ({
+      id:           row.id,
+      name:         row.name,
+      nodes:        row.data?.nodes        ?? [],
+      edges:        row.data?.edges        ?? [],
+      nodeCounters: row.data?.nodeCounters ?? {},
+      viewport:     row.data?.viewport,
+      createdAt:    row.data?.createdAt    ?? Date.parse(row.created_at),
+      updatedAt:    row.data?.updatedAt    ?? row.data?.createdAt ?? Date.parse(row.created_at),
+      isPublic:     row.is_public          ?? false,
+    }));
+
+    if (dbSpaces.length) loadSpacesFromDB(dbSpaces);
+    seedBaseline(session.user.id, dbSpaces);
+    const now = new Date();
+    lastSyncedRef.current = now.getTime();
+    setLastSyncedAt(now);
+    setStatus("synced");
+    return true;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // ── Load from DB on mount (after hydration) ──────────────────────────────────
   useEffect(() => {
     if (!hydrated) return;
-    (async () => {
-      if (GUEST) {
-        try {
-          const res = await fetch("/api/guest-spaces");
-          if (!res.ok) return;
-          const { spaces: dbSpaces } = (await res.json()) as { spaces: Space[] };
-          if (!dbSpaces?.length) return;
-          loadSpacesFromDB(dbSpaces);
-          const now = new Date();
-          lastSyncedRef.current = now.getTime();
-          setLastSyncedAt(now);
-          setStatus("synced");
-        } catch {
-          /* keep local state */
-        }
-        return;
-      }
+    (async () => { await load(); })();
+  }, [hydrated, load]); // run once after hydration (`load` is stable)
 
-      const supabase = createClient();
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+  // ── What changed since the last save ─────────────────────────────────────────
+  const collectChanges = () => {
+    const { spaces: current, deletedSpaceIds } = useWorkflowStore.getState();
+    const upserts: { space: Space; json: string }[] = [];
+    for (const sp of current) {
+      const known = savedRef.current.get(sp.id);
+      // Empty workflows that were never saved are local placeholders: skip them.
+      // Once saved, a workflow stays saved even if all its nodes are removed.
+      if (known === undefined && sp.nodes.length === 0) continue;
+      if (savedObjRef.current.get(sp.id) === sp) continue;
+      const json = serializeSpace(sp);
+      if (json === known) { savedObjRef.current.set(sp.id, sp); continue; }
+      upserts.push({ space: sp, json });
+    }
+    return { upserts, deletes: [...deletedSpaceIds] };
+  };
 
-      const { data, error } = await supabase
-        .from("spaces")
-        .select("id, name, data, is_public, created_at")
-        .eq("user_id", session.user.id)
-        .order("created_at", { ascending: true });
-
-      console.log("[SpaceSync] DB load:", { error, rows: data?.length, data, session: session.user.id });
-      if (error || !data?.length) return;
-
-      const dbSpaces: Space[] = data.map((row) => ({
-        id:           row.id,
-        name:         row.name,
-        nodes:        row.data?.nodes        ?? [],
-        edges:        row.data?.edges        ?? [],
-        nodeCounters: row.data?.nodeCounters ?? {},
-        viewport:     row.data?.viewport,
-        createdAt:    row.data?.createdAt    ?? Date.parse(row.created_at),
-        updatedAt:    row.data?.updatedAt    ?? row.data?.createdAt ?? Date.parse(row.created_at),
-        isPublic:     row.is_public          ?? false,
-      }));
-
-      loadSpacesFromDB(dbSpaces);
-      const now = new Date();
-      lastSyncedRef.current = now.getTime();
-      setLastSyncedAt(now);
-      setStatus("synced");
-    })();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hydrated]); // run once after hydration
+  const markSaved = (upserts: { space: Space; json: string }[], deletes: string[]) => {
+    for (const { space, json } of upserts) {
+      savedRef.current.set(space.id, json);
+      savedObjRef.current.set(space.id, space);
+    }
+    for (const id of deletes) {
+      savedRef.current.delete(id);
+      savedObjRef.current.delete(id);
+    }
+    if (deletes.length) useWorkflowStore.getState().ackDeletedSpaces(deletes);
+  };
 
   // ── Core save (no rate-limit checks) ────────────────────────────────────────
   // `keepalive` lets the request outlive the page during an unload/pagehide
-  // flush (capped at ~64KB of body by the browser — fine for the stripped
-  // spaces payload; a normal fetch is used for the regular debounced path).
+  // flush (capped at ~64KB of body by the browser — usually fine now that only
+  // changed workflows are sent; a normal fetch is used for the debounced path).
   const save = useCallback(async ({ keepalive = false }: { keepalive?: boolean } = {}) => {
     dirtyRef.current = false;
     immediateRef.current = false;
+
+    let owner: string;
+    let supabase: ReturnType<typeof createClient> | null = null;
     if (GUEST) {
-      setStatus("syncing");
-      try {
-        const spacesToSave = useWorkflowStore.getState().spaces.filter((sp) => sp.nodes.length > 0);
+      owner = GUEST_OWNER;
+    } else {
+      supabase = createClient();
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) return;
+      owner = session.user.id;
+    }
+
+    // First save, or a different user signed in: load their workflows first.
+    if (loadedForRef.current !== owner && !(await load())) {
+      dirtyRef.current = true;
+      setStatus("error");
+      return;
+    }
+
+    const { upserts, deletes } = collectChanges();
+    if (upserts.length === 0 && deletes.length === 0) {
+      setStatus("synced");
+      return;
+    }
+
+    setStatus("syncing");
+    try {
+      if (GUEST) {
         const res = await fetch("/api/guest-spaces", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           keepalive,
           body: JSON.stringify({
-            spaces: spacesToSave.map((sp) => ({
-              ...sp,
-              nodes: sp.nodes.map((n) => ({ ...n, data: { ...n.data, inputImage: undefined } })),
-            })),
+            spaces: upserts.map(({ space }) => ({ ...space, nodes: stripNodes(space.nodes) })),
+            deletedIds: deletes,
           }),
         });
         if (!res.ok) throw new Error(String(res.status));
-        const now = new Date();
-        lastSyncedRef.current = now.getTime();
-        setLastSyncedAt(now);
-        setStatus("synced");
-      } catch {
-        dirtyRef.current = true;
-        setStatus("error");
-      }
-      return;
-    }
-
-    const supabase = createClient();
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) return;
-
-    setStatus("syncing");
-    try {
-      // Only persist spaces that have at least one node
-      const spacesToSave = useWorkflowStore.getState().spaces.filter((sp) => sp.nodes.length > 0);
-
-      if (spacesToSave.length > 0) {
-        const rows = spacesToSave.map((sp) => ({
-          id:        sp.id,
-          user_id:   session.user.id,
-          name:      sp.name,
-          is_public: sp.isPublic ?? false,
-          data:    {
-            nodes: sp.nodes.map((n) => ({
-              ...n,
-              data: { ...n.data, inputImage: undefined },
-            })),
-            edges:        sp.edges,
-            nodeCounters: sp.nodeCounters,
-            viewport:     sp.viewport,
-            createdAt:    sp.createdAt,
-            updatedAt:    sp.updatedAt ?? sp.createdAt,
-          },
-        }));
-
-        const { error } = await supabase
-          .from("spaces")
-          .upsert(rows, { onConflict: "id" });
-
-        if (error) throw error;
+      } else {
+        if (upserts.length > 0) {
+          const rows = upserts.map(({ space }) => ({ id: space.id, user_id: owner, ...spacePayload(space) }));
+          const { error } = await supabase!.from("spaces").upsert(rows, { onConflict: "id" });
+          if (error) throw error;
+        }
+        if (deletes.length > 0) {
+          const { error } = await supabase!
+            .from("spaces")
+            .delete()
+            .eq("user_id", owner)
+            .in("id", deletes);
+          if (error) throw error;
+        }
       }
 
-      // Only count non-empty spaces as "existing" — empty ones are local-only
-      const currentIds = spacesToSave.map((sp) => sp.id);
-      await supabase
-        .from("spaces")
-        .delete()
-        .eq("user_id", session.user.id)
-        .not("id", "in", `(${currentIds.join(",")})`);
-
+      markSaved(upserts, deletes);
       const now = new Date();
       lastSyncedRef.current = now.getTime();
       setLastSyncedAt(now);
@@ -187,7 +257,7 @@ export function useSpaceSync() {
       dirtyRef.current = true;
       setStatus("error");
     }
-  }, []);
+  }, [load]);
 
   // ── Immediate sync (bypasses debounce + rate-limit) ──────────────────────────
   const syncNow = useCallback(() => {
