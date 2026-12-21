@@ -6,6 +6,7 @@
  * Drop-in replacement for /_next/image for R2 URLs.
  */
 import { NextRequest, NextResponse } from "next/server";
+import { isUnderBase } from "@/lib/net/urlBase";
 import sharp from "sharp";
 
 export const runtime = "nodejs";
@@ -20,7 +21,7 @@ export async function GET(req: NextRequest) {
   const wParam = Number(searchParams.get("w") ?? "384");
 
   if (!url) return new NextResponse("Missing url", { status: 400 });
-  if (!R2_BASE || !url.startsWith(R2_BASE)) {
+  if (!isUnderBase(url, R2_BASE)) {
     return new NextResponse("Forbidden", { status: 403 });
   }
 

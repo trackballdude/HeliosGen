@@ -1,10 +1,11 @@
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import { randomUUID } from "crypto";
-import https from "node:https";
-import http  from "node:http";
 import { hashBuffer, lookupAssetHash, storeAssetHash } from "./assetCache";
 import { GUEST_MODE } from "./guestMode";
 import { stripMetadata } from "./mediaMetadata";
+import { extensionFor, requireMedia, storageFolder } from "./mediaSniff";
+import { safeFetchBuffer } from "./net/safeFetch";
+import { isUnderBase } from "./net/urlBase";
 import * as localStore from "./guest/localStorage";
 
 let _s3: S3Client | null = null;
@@ -27,28 +28,28 @@ function cdnUrl(key: string): string {
   return `${process.env.R2_PUBLIC_URL!.replace(/\/$/, "")}/${key}`;
 }
 
-function ext(contentType: string): string {
-  if (contentType.includes("mp4"))  return "mp4";
-  if (contentType.includes("webm")) return "webm";
-  if (contentType.includes("png"))  return "png";
-  if (contentType.includes("gif"))  return "gif";
-  if (contentType.includes("webp")) return "webp";
-  return "jpg";
-}
-
-/** Upload a Buffer to R2 (or local disk in guest mode) and return the public URL. */
+/**
+ * Upload a Buffer to R2 (or local disk in guest mode) and return the public URL.
+ *
+ * Only images, videos and audio are stored, recognised by content; the stored
+ * type comes from the content too, never from `declaredType`. `folder` is
+ * limited to the app's own folders. Throws NotMediaError for anything else.
+ */
 export async function uploadBuffer(
   buffer: Buffer,
-  contentType: string,
-  folder: string
+  declaredType: string,
+  folderIn: string
 ): Promise<string> {
+  void declaredType; // kept for callers; the content decides
+  const { mimeType: contentType } = requireMedia(buffer);
+  const folder = storageFolder(folderIn);
   if (GUEST_MODE) return localStore.uploadBuffer(buffer, contentType, folder);
   buffer = await stripMetadata(buffer, contentType);
   const hash = hashBuffer(buffer);
   const cached = await lookupAssetHash(hash);
   if (cached) return cached;
 
-  const key = `${folder}/${randomUUID()}.${ext(contentType)}`;
+  const key = `${folder}/${randomUUID()}.${extensionFor(contentType)}`;
   const url = cdnUrl(key);
 
   await getS3().send(
@@ -71,41 +72,21 @@ export async function uploadBuffer(
 }
 
 /** Fetch a remote URL to a Buffer using Node.js core (immune to Next.js AbortSignal patching). */
-function fetchToBuffer(url: string, maxRedirects = 5): Promise<{ buf: Buffer; contentType: string }> {
-  return new Promise((resolve, reject) => {
-    if (maxRedirects <= 0) return reject(new Error("Too many redirects"));
-    const u   = new URL(url);
-    const mod = u.protocol === "https:" ? https : (http as unknown as typeof https);
-    mod.get(url, (res) => {
-      if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        return fetchToBuffer(res.headers.location, maxRedirects - 1).then(resolve).catch(reject);
-      }
-      if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-        return reject(new Error(`HTTP ${res.statusCode} fetching ${url}`));
-      }
-      const chunks: Buffer[] = [];
-      res.on("data",  (c: Buffer) => chunks.push(c));
-      res.on("end",   () => resolve({ buf: Buffer.concat(chunks), contentType: res.headers["content-type"] ?? "image/jpeg" }));
-      res.on("error", reject);
-    }).on("error", reject);
-  });
-}
-
-/** Fetch a remote URL, upload to R2 (or local disk in guest mode), return URL. */
+/**
+ * Fetch a remote URL and store it (R2, or local disk in guest mode); return the
+ * stored URL. The download refuses private network addresses and is limited in
+ * size and time (lib/net/safeFetch.ts).
+ */
 export async function mirrorToR2(sourceUrl: string, folder: string): Promise<string> {
-  if (GUEST_MODE) return localStore.mirrorToStorage(sourceUrl, folder);
-  const { buf, contentType } = await fetchToBuffer(sourceUrl);
+  const { buf, contentType } = await safeFetchBuffer(sourceUrl);
   return uploadBuffer(buf, contentType, folder);
 }
 
-/** Upload a base64 data URL to R2 (or local disk in guest mode), return URL. */
+/** Store a base64 data URL (R2, or local disk in guest mode); return the stored URL. */
 export async function uploadDataUrl(dataUrl: string, folder: string): Promise<string> {
-  if (GUEST_MODE) return localStore.uploadDataUrl(dataUrl, folder);
-  const m = dataUrl.match(/^data:([^;]+);base64,([\s\S]+)$/);
-  if (!m) throw new Error("uploadDataUrl: not a valid data URL");
-  const contentType = m[1];
-  const buf = Buffer.from(m[2], "base64");
-  return uploadBuffer(buf, contentType, folder);
+  const m = dataUrl.match(/^data:([^;,]*)(?:;[^,]*)?;base64,([\s\S]+)$/);
+  if (!m) throw new Error("uploadDataUrl: not a valid base64 data URL");
+  return uploadBuffer(Buffer.from(m[2], "base64"), m[1], folder);
 }
 
 /** Resolve any URL to a stored URL (R2 or local disk in guest mode). */
@@ -113,6 +94,6 @@ export async function ensureR2(url: string, folder: string): Promise<string> {
   if (GUEST_MODE) return localStore.ensureStorage(url, folder);
   const cdnBase = process.env.R2_PUBLIC_URL ?? "";
   if (url.startsWith("data:"))        return uploadDataUrl(url, folder);
-  if (cdnBase && url.startsWith(cdnBase)) return url;
+  if (isUnderBase(url, cdnBase)) return url;
   return mirrorToR2(url, folder);
 }
