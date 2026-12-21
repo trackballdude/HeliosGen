@@ -79,7 +79,7 @@ export const NODE_TYPES: NodeTypeSpec[] = [
   {
     type: "imageInputNode",
     label: "Image",
-    description: "An uploaded reference image.",
+    description: "A reference image. Added empty by Claude; the user drops or pastes an image into it in the editor.",
     inputs: [],
     outputs: [{ handle: null, label: "Image", dataType: "image" }],
     settings: [
@@ -90,7 +90,7 @@ export const NODE_TYPES: NodeTypeSpec[] = [
   {
     type: "videoInputNode",
     label: "Video",
-    description: "An uploaded video. Outputs frames, the video itself and its audio as references.",
+    description: "A video. Outputs frames, the video itself and its audio as references. Added empty by Claude; the user drops the video into it in the editor.",
     inputs: [],
     outputs: VIDEO_OUTPUTS,
     settings: [
@@ -125,10 +125,10 @@ export const NODE_TYPES: NodeTypeSpec[] = [
       { handle: "prompt",         label: "Prompt",          dataType: "text",  max: 1, notes: "From a Text or Assistant node" },
       { handle: "startFrame",     label: "Start frame",     dataType: "image", max: 1 },
       { handle: "endFrame",       label: "End frame",       dataType: "image", max: 1 },
-      { handle: "resource",       label: "Reference image", dataType: "image", max: 3, notes: "Each source at most once; none for motion-control models" },
+      { handle: "resource",       label: "Reference image", dataType: "image", notes: "Max per model (list_models limits.referenceImages); each source at most once; none for motion-control models" },
       { handle: "videoRef",       label: "Motion video",    dataType: "video", max: 1, notes: "From a Video or Video Generator node" },
-      { handle: "referenceVideo", label: "Reference video", dataType: "video" },
-      { handle: "audioRef",       label: "Reference audio", dataType: "audio" },
+      { handle: "referenceVideo", label: "Reference video", dataType: "video", notes: "Max per model (list_models limits.referenceVideos); each source at most once" },
+      { handle: "audioRef",       label: "Reference audio", dataType: "audio", notes: "Max per model (list_models limits.referenceAudios); each source at most once" },
     ],
     outputs: VIDEO_OUTPUTS,
     settings: [
@@ -271,8 +271,9 @@ export function isConnectionAllowed(connection: ConnectionLike, nodes: NodeLike[
       if (taken) return false;
     }
     if (connection.targetHandle === "resource") {
-      // Motion control uses videoRef instead — resource is blocked above via handles check
-      const maxResources = isMotionControl ? 0 : 3;
+      // Motion control uses videoRef instead — resource is blocked above via handles check.
+      // Per-model limit, as the node and the gallery show it (default 3).
+      const maxResources = isMotionControl ? 0 : (videoCfg?.maxResources ?? 3);
       const count = edges.filter(
         (e) => e.target === connection.target && e.targetHandle === "resource"
       ).length;
@@ -280,6 +281,19 @@ export function isConnectionAllowed(connection: ConnectionLike, nodes: NodeLike[
       // Same source can't connect twice via resource
       const dup = edges.some(
         (e) => e.source === connection.source && e.target === connection.target && e.targetHandle === "resource"
+      );
+      if (dup) return false;
+    }
+    if (connection.targetHandle === "referenceVideo" || connection.targetHandle === "audioRef") {
+      const max = connection.targetHandle === "referenceVideo"
+        ? (videoCfg?.maxReferenceVideos ?? 3)
+        : (videoCfg?.maxReferenceAudios ?? 3);
+      const count = edges.filter(
+        (e) => e.target === connection.target && e.targetHandle === connection.targetHandle
+      ).length;
+      if (count >= max) return false;
+      const dup = edges.some(
+        (e) => e.source === connection.source && e.target === connection.target && e.targetHandle === connection.targetHandle
       );
       if (dup) return false;
     }

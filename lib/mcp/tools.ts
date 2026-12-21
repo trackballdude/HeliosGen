@@ -177,8 +177,9 @@ export const TOOLS: ToolDef[] = [
     name: "list_models",
     title: "List models",
     description:
-      "Image and video generation models, with what each accepts: aspect ratios, durations, reference limits " +
-      "and, for video models, which inputs (handles) the Video Generator node exposes with that model.",
+      "Image and video generation models, with what each accepts: aspect ratios, output durations (length of the " +
+      "generated video, set with the node's duration setting), how many reference images/videos/audios can be " +
+      "connected, and, for video models, which inputs (handles) the Video Generator node exposes with that model.",
     scope: "read",
     readOnly: true,
     inputSchema: {
@@ -204,8 +205,9 @@ export const TOOLS: ToolDef[] = [
         provider: m.provider,
         ratios: m.ratios,
         defaultRatio: m.defaultRatio,
-        durations: m.durations,
-        defaultDuration: m.defaultDuration,
+        // Length of the generated video, in seconds (not a limit on reference clips).
+        outputDurations: m.durations,
+        defaultOutputDuration: m.defaultDuration,
         inputs: m.handles,
         requiredInputs: m.requiredHandles ?? [],
         promptOptional: m.promptOptional ?? false,
@@ -245,7 +247,8 @@ const staleMessage = (current: number | undefined, base: number) =>
 
 const OPERATION_HELP =
   "Operations, applied in order, all or nothing:\n" +
-  `- {"op":"add_node","type":one of ${ADDABLE_TYPES.join("|")},"ref"?:"name to use for it later in this call","label"?,"position"?:{"x","y"},"settings"?:{...}}\n` +
+  `- {"op":"add_node","type":one of ${ADDABLE_TYPES.join("|")},"ref"?:"name to use for it later in this call","label"?,"position"?:{"x","y"},"settings"?:{...}} ` +
+  "(imageInputNode and videoInputNode are added empty; tell the user to drop the file into them in the editor)\n" +
   '- {"op":"update_node","node":id or ref,"settings"?:{...; null removes a setting},"label"?,"position"?}\n' +
   '- {"op":"delete_node","node":id or ref} (also removes its connections)\n' +
   '- {"op":"connect","from":{"node","handle"},"to":{"node","handle"}} (handle null/omitted = the single unnamed output)\n' +

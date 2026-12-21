@@ -49,8 +49,12 @@ export interface EditResult {
   summary: string[];
 }
 
-/** Node types Claude can add. Image/video inputs need an upload; groups are arranged in the editor. */
-export const ADDABLE_TYPES = ["promptNode", "generateNode", "videoGeneratorNode", "assistantNode"];
+/**
+ * Node types Claude can add. Image and video inputs are added empty: the user drops the file
+ * into them in the editor (Claude can't upload). Groups are arranged in the editor.
+ */
+export const ADDABLE_TYPES = ["promptNode", "generateNode", "videoGeneratorNode", "assistantNode", "imageInputNode", "videoInputNode"];
+const INPUT_TYPES = new Set(["imageInputNode", "videoInputNode"]);
 export const MAX_OPERATIONS = 100;
 const MAX_TEXT = 20_000;
 
@@ -234,8 +238,7 @@ export function applyOperations(name: string, input: StoredData, operations: unk
       case "add_node": {
         const type = str(raw.type, `${where}: "type"`, 50);
         if (!ADDABLE_TYPES.includes(type)) {
-          throw new EditError(`${where}: can't add "${type}" nodes. Addable: ${ADDABLE_TYPES.join(", ")}` +
-            (type === "imageInputNode" || type === "videoInputNode" ? " (uploads are added in the editor)" : ""));
+          throw new EditError(`${where}: can't add "${type}" nodes. Addable: ${ADDABLE_TYPES.join(", ")}`);
         }
         const ref = raw.ref === undefined ? undefined : str(raw.ref, `${where}: "ref"`, 100);
         if (ref && (created[ref] || byId(ref))) throw new EditError(`${where}: ref "${ref}" is already used`);
@@ -270,9 +273,11 @@ export function applyOperations(name: string, input: StoredData, operations: unk
         if (raw.settings !== undefined) data = applySettings(type, data, raw.settings, where);
 
         const id = `${type}-${uid()}`;
-        nodes.push({ id, type, position: pos, style: { width: size.w, height: size.h }, data });
+        // Like the editor: input nodes size their height to the media.
+        const style = INPUT_TYPES.has(type) ? { width: size.w } : { width: size.w, height: size.h };
+        nodes.push({ id, type, position: pos, style, data });
         if (ref) created[ref] = id;
-        summary.push(`Added ${data.label} (${id})`);
+        summary.push(`Added ${data.label} (${id})` + (INPUT_TYPES.has(type) ? " — empty: the user adds the file in the editor" : ""));
         break;
       }
 
