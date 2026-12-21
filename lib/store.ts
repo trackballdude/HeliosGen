@@ -233,6 +233,11 @@ interface WorkflowStore {
   setSidebarCollapsed:       (v: boolean) => void;
   saveViewport: (viewport: { x: number; y: number; zoom: number }) => void;
   loadSpacesFromDB: (spaces: Space[]) => void;
+  /**
+   * Apply workflows changed or deleted elsewhere (another tab, device, or MCP).
+   * The caller filters out workflows with unsaved local edits.
+   */
+  applyRemoteSpaces: (changes: { upserts: Space[]; removedIds: string[] }) => void;
   clearLocalData: () => void;
 
   // ── Per-type node defaults (last-used params)
@@ -693,6 +698,37 @@ export const useWorkflowStore = create<WorkflowStore>()(
               nodes:         active.nodes,
               edges:         active.edges,
               nodeCounters:  active.nodeCounters,
+            };
+          }),
+
+        applyRemoteSpaces: ({ upserts, removedIds }) =>
+          set((s) => {
+            const removed     = new Set(removedIds);
+            const pendingDel  = new Set(s.deletedSpaceIds);
+            const incoming    = new Map(upserts.filter((sp) => !pendingDel.has(sp.id)).map((sp) => [sp.id, sp]));
+
+            // Replace in place (keeps the user's ordering), drop removed, append new.
+            let spaces = s.spaces
+              .filter((sp) => !removed.has(sp.id))
+              .map((sp) => incoming.get(sp.id) ?? sp);
+            const localIds = new Set(s.spaces.map((sp) => sp.id));
+            for (const sp of incoming.values()) if (!localIds.has(sp.id)) spaces.push(sp);
+            if (spaces.length === 0) spaces = [makeSpace("Space 1")];
+
+            const active = spaces.find((sp) => sp.id === s.activeSpaceId) ?? spaces[0];
+            const activeChanged = active.id !== s.activeSpaceId || incoming.has(active.id);
+            if (!activeChanged) return { spaces };
+
+            // The open workflow changed underneath us: show the new version. The
+            // undo history refers to the old version, so it's cleared.
+            return {
+              spaces,
+              activeSpaceId: active.id,
+              nodes:         active.nodes,
+              edges:         active.edges,
+              nodeCounters:  active.nodeCounters,
+              undoStack:     [],
+              redoStack:     [],
             };
           }),
 

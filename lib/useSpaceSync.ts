@@ -6,6 +6,8 @@ import { SYNC_NOW_EVENT, requestWorkflowSync } from "./workflowSyncBus";
 
 const DEBOUNCE_MS  = 1_500; // continuous edits (drag frames, typing): coalesce
 const IMMEDIATE_MS = 250;   // discrete edits (add/delete/connect/resize-end): near-instant, still coalesces a burst
+// `focus` and `visibilitychange` usually fire together; refresh at most once per burst.
+const REFRESH_MIN_INTERVAL_MS = 2_000;
 const GUEST = process.env.NEXT_PUBLIC_GUEST_MODE === "true";
 
 // Baseline owner key for guest mode (single local user).
@@ -35,6 +37,51 @@ function spacePayload(sp: Space) {
 /** Comparable snapshot of what the server holds for a workflow. */
 function serializeSpace(sp: Space): string {
   return JSON.stringify(spacePayload(sp));
+}
+
+/**
+ * Fetch the current user's workflows from the server (Supabase, or the local
+ * SQLite API in guest mode). Returns null when signed out or on any error.
+ */
+async function fetchServerSpaces(): Promise<{ owner: string; spaces: Space[] } | null> {
+  if (GUEST) {
+    try {
+      const res = await fetch("/api/guest-spaces", { cache: "no-store" });
+      if (!res.ok) return null;
+      const { spaces } = (await res.json()) as { spaces: Space[] };
+      return { owner: GUEST_OWNER, spaces: spaces ?? [] };
+    } catch {
+      return null;
+    }
+  }
+
+  const supabase = createClient();
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) return null;
+
+  const { data, error } = await supabase
+    .from("spaces")
+    .select("id, name, data, is_public, created_at")
+    .eq("user_id", session.user.id)
+    .order("created_at", { ascending: true });
+
+  if (error) {
+    console.error("[SpaceSync] DB load failed:", error.message);
+    return null;
+  }
+
+  const spaces: Space[] = (data ?? []).map((row) => ({
+    id:           row.id,
+    name:         row.name,
+    nodes:        row.data?.nodes        ?? [],
+    edges:        row.data?.edges        ?? [],
+    nodeCounters: row.data?.nodeCounters ?? {},
+    viewport:     row.data?.viewport,
+    createdAt:    row.data?.createdAt    ?? Date.parse(row.created_at),
+    updatedAt:    row.data?.updatedAt    ?? row.data?.createdAt ?? Date.parse(row.created_at),
+    isPublic:     row.is_public          ?? false,
+  }));
+  return { owner: session.user.id, spaces };
 }
 
 export type SyncStatus = "idle" | "syncing" | "synced" | "error";
@@ -98,52 +145,10 @@ export function useSpaceSync() {
 
   // ── Load from the server; returns false if it couldn't be loaded ────────────
   const load = useCallback(async (): Promise<boolean> => {
-    if (GUEST) {
-      try {
-        const res = await fetch("/api/guest-spaces");
-        if (!res.ok) return false;
-        const { spaces: dbSpaces } = (await res.json()) as { spaces: Space[] };
-        if (dbSpaces?.length) loadSpacesFromDB(dbSpaces);
-        seedBaseline(GUEST_OWNER, dbSpaces ?? []);
-        const now = new Date();
-        lastSyncedRef.current = now.getTime();
-        setLastSyncedAt(now);
-        setStatus("synced");
-        return true;
-      } catch {
-        return false; /* keep local state */
-      }
-    }
-
-    const supabase = createClient();
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) return false;
-
-    const { data, error } = await supabase
-      .from("spaces")
-      .select("id, name, data, is_public, created_at")
-      .eq("user_id", session.user.id)
-      .order("created_at", { ascending: true });
-
-    if (error) {
-      console.error("[SpaceSync] DB load failed:", error.message);
-      return false;
-    }
-
-    const dbSpaces: Space[] = (data ?? []).map((row) => ({
-      id:           row.id,
-      name:         row.name,
-      nodes:        row.data?.nodes        ?? [],
-      edges:        row.data?.edges        ?? [],
-      nodeCounters: row.data?.nodeCounters ?? {},
-      viewport:     row.data?.viewport,
-      createdAt:    row.data?.createdAt    ?? Date.parse(row.created_at),
-      updatedAt:    row.data?.updatedAt    ?? row.data?.createdAt ?? Date.parse(row.created_at),
-      isPublic:     row.is_public          ?? false,
-    }));
-
-    if (dbSpaces.length) loadSpacesFromDB(dbSpaces);
-    seedBaseline(session.user.id, dbSpaces);
+    const fetched = await fetchServerSpaces();
+    if (!fetched) return false;
+    if (fetched.spaces.length) loadSpacesFromDB(fetched.spaces);
+    seedBaseline(fetched.owner, fetched.spaces);
     const now = new Date();
     lastSyncedRef.current = now.getTime();
     setLastSyncedAt(now);
@@ -258,6 +263,79 @@ export function useSpaceSync() {
       setStatus("error");
     }
   }, [load]);
+
+  // ── Pull changes made elsewhere (other tabs, devices, MCP) ───────────────────
+  // Runs when the tab regains focus. Pending local edits are saved first, then
+  // the server's workflows are compared with what this tab last saved/loaded:
+  // anything that changed, appeared or disappeared on the server is applied —
+  // except workflows with unsaved local edits, which are never overwritten.
+  const refreshingRef  = useRef(false);
+  const lastRefreshRef = useRef(0);
+
+  const refresh = useCallback(async () => {
+    if (refreshingRef.current) return;
+    if (Date.now() - lastRefreshRef.current < REFRESH_MIN_INTERVAL_MS) return;
+    refreshingRef.current = true;
+    lastRefreshRef.current = Date.now();
+    try {
+      if (dirtyRef.current) {
+        if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+        await save();
+        if (dirtyRef.current) return; // save failed: don't pull over unsaved work
+      }
+
+      const fetched = await fetchServerSpaces();
+      if (!fetched) return;
+      if (loadedForRef.current !== fetched.owner) {
+        // Never loaded, or a different user is signed in now: do a full load.
+        await load();
+        return;
+      }
+
+      const localDirty = new Set(collectChanges().upserts.map((u) => u.space.id));
+      const pendingDel = new Set(useWorkflowStore.getState().deletedSpaceIds);
+      const serverIds  = new Set(fetched.spaces.map((sp) => sp.id));
+
+      const upserts: { space: Space; json: string }[] = [];
+      for (const sp of fetched.spaces) {
+        if (localDirty.has(sp.id) || pendingDel.has(sp.id)) continue;
+        const json = serializeSpace(sp);
+        if (json !== savedRef.current.get(sp.id)) upserts.push({ space: sp, json });
+      }
+      const removedIds = [...savedRef.current.keys()].filter(
+        (id) => !serverIds.has(id) && !localDirty.has(id),
+      );
+      if (upserts.length === 0 && removedIds.length === 0) return;
+
+      useWorkflowStore.getState().applyRemoteSpaces({
+        upserts: upserts.map((u) => u.space),
+        removedIds,
+      });
+      // What the server holds is now what this tab holds for these workflows.
+      for (const { space, json } of upserts) {
+        savedRef.current.set(space.id, json);
+        savedObjRef.current.set(space.id, space);
+      }
+      for (const id of removedIds) {
+        savedRef.current.delete(id);
+        savedObjRef.current.delete(id);
+      }
+    } finally {
+      refreshingRef.current = false;
+    }
+  }, [load, save]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const onFocus = () => { void refresh(); };
+    const onVisible = () => { if (document.visibilityState === "visible") void refresh(); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [hydrated, refresh]);
 
   // ── Immediate sync (bypasses debounce + rate-limit) ──────────────────────────
   const syncNow = useCallback(() => {
