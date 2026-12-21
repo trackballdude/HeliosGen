@@ -600,9 +600,13 @@ export default function WorkflowCanvas() {
                 headers: { "Content-Type": file.type || "video/mp4", ...authHdr },
                 body: bytes,
               });
-              const { cdnUrl } = await (await res.json()) as { cdnUrl?: string };
-              if (cdnUrl) updateNodeDataRef.current(nodeId, { videoUrl: cdnUrl });
-            } catch { /* blob URL stays as fallback */ }
+              const json = await res.json().catch(() => ({})) as { cdnUrl?: string; error?: string };
+              if (!res.ok || !json.cdnUrl) throw new Error(json.error ?? `Upload failed (${res.status})`);
+              updateNodeDataRef.current(nodeId, { videoUrl: json.cdnUrl });
+            } catch (err) {
+              // Blob URL stays for local preview; flag the failure so the node stops showing "uploading".
+              updateNodeDataRef.current(nodeId, { uploadError: err instanceof Error ? err.message : "Upload failed" });
+            }
           })();
         }
       }

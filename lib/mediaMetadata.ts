@@ -6,6 +6,7 @@ import { promisify } from "util";
 import sharp from "sharp";
 
 const execFileAsync = promisify(execFile);
+let warnedMissingFfmpeg = false;
 
 /** Strip EXIF/IPTC/XMP (images) or metadata tags (video) from a buffer before storage. */
 export async function stripMetadata(buffer: Buffer, contentType: string): Promise<Buffer> {
@@ -26,6 +27,18 @@ export async function stripMetadata(buffer: Buffer, contentType: string): Promis
         "-y", outputPath,
       ]);
       return await readFile(outputPath);
+    } catch (err) {
+      // ffmpeg isn't installed on this host (e.g. the desktop app doesn't bundle it).
+      // Don't block the upload over metadata stripping — store the original bytes.
+      const e = err as NodeJS.ErrnoException;
+      if (e.code === "ENOENT" && e.syscall === "spawn ffmpeg") {
+        if (!warnedMissingFfmpeg) {
+          warnedMissingFfmpeg = true;
+          console.warn("[mediaMetadata] ffmpeg not found on PATH — video metadata will not be stripped");
+        }
+        return buffer;
+      }
+      throw err;
     } finally {
       await Promise.all([
         unlink(inputPath).catch(() => {}),

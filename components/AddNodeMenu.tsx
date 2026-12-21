@@ -194,16 +194,18 @@ export default function AddNodeMenu({ anchorRect, onClose }: AddNodeMenuProps) {
           headers,
           body: bytes,
         });
-        const { cdnUrl } = await res.json() as { cdnUrl?: string };
-        if (cdnUrl) {
-          URL.revokeObjectURL(blobUrl);
-          useWorkflowStore.getState().updateNodeData(
-            nodeId,
-            isVideo ? { videoUrl: cdnUrl } : { inputImage: cdnUrl, r2Url: cdnUrl },
-          );
-        }
-      } catch {
-        // blob URL stays as fallback until page reload
+        const json = await res.json().catch(() => ({})) as { cdnUrl?: string; error?: string };
+        if (!res.ok || !json.cdnUrl) throw new Error(json.error ?? `Upload failed (${res.status})`);
+        URL.revokeObjectURL(blobUrl);
+        useWorkflowStore.getState().updateNodeData(
+          nodeId,
+          isVideo ? { videoUrl: json.cdnUrl } : { inputImage: json.cdnUrl, r2Url: json.cdnUrl },
+        );
+      } catch (err) {
+        // blob URL stays as a local preview; flag the failure so the node stops showing "uploading"
+        useWorkflowStore.getState().updateNodeData(nodeId, {
+          uploadError: err instanceof Error ? err.message : "Upload failed",
+        });
       }
     },
     [addNextToToolbar],

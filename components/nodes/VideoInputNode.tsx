@@ -129,7 +129,11 @@ export default function VideoInputNode({ id, data, selected }: NodeProps<VideoIn
   }, [videoUrl]);
 
   // Uploading: internal loadFile sets `uploading`; canvas drop detected via blob URL
-  const isUploading = uploading || !!baseVideoUrl?.startsWith("blob:");
+  // `uploadError` is set by background uploads (canvas drop / add-node menu) that fail,
+  // so a dead blob URL doesn't read as "still uploading" forever.
+  const dataUploadErr = data.uploadError as string | undefined;
+  const isUploading = uploading || (!!baseVideoUrl?.startsWith("blob:") && !dataUploadErr);
+  const shownUploadErr = uploadErr ?? dataUploadErr ?? null;
 
   const fmtTime = (s: number) =>
     `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
@@ -413,7 +417,7 @@ export default function VideoInputNode({ id, data, selected }: NodeProps<VideoIn
       const lookupRes = await fetch(`/api/lookup-asset?hash=${hash}`, { headers: authHeaders });
       const { cdnUrl: cached } = await lookupRes.json() as { cdnUrl: string | null };
       if (cached) {
-        updateNodeData(id, { videoUrl: cached, videoAspectRatio: undefined, capturedFrameUrl: undefined });
+        updateNodeData(id, { videoUrl: cached, videoAspectRatio: undefined, capturedFrameUrl: undefined, uploadError: undefined });
         return;
       }
     } catch { /* fall through */ }
@@ -421,7 +425,7 @@ export default function VideoInputNode({ id, data, selected }: NodeProps<VideoIn
     if (localUrlRef.current) URL.revokeObjectURL(localUrlRef.current);
     const blobUrl = URL.createObjectURL(file);
     localUrlRef.current = blobUrl;
-    updateNodeData(id, { videoUrl: blobUrl, videoAspectRatio: undefined, capturedFrameUrl: undefined });
+    updateNodeData(id, { videoUrl: blobUrl, videoAspectRatio: undefined, capturedFrameUrl: undefined, uploadError: undefined });
     setUploading(true);
 
     try {
@@ -1321,9 +1325,9 @@ export default function VideoInputNode({ id, data, selected }: NodeProps<VideoIn
             </div>
           )}
 
-          {uploadErr && !uploading && (
+          {shownUploadErr && !uploading && (
             <div className="absolute bottom-0 left-0 right-0 bg-black/70 px-2 py-1 text-[10px] text-red-400 text-center">
-              {uploadErr}
+              {shownUploadErr}
             </div>
           )}
         </div>
@@ -1414,7 +1418,7 @@ export default function VideoInputNode({ id, data, selected }: NodeProps<VideoIn
           <p className="text-[11px] text-[#A0A0A0]">Drop video or{" "}<span className="underline underline-offset-2 text-white">browse</span></p>
           <p className="text-[10px] text-[#4A4A45] mt-1">Max 100 MB</p>
         </div>
-        {uploadErr && <p className="text-[10px] text-red-400 mt-1.5 text-center">{uploadErr}</p>}
+        {shownUploadErr && <p className="text-[10px] text-red-400 mt-1.5 text-center">{shownUploadErr}</p>}
       </div>
 
       <input ref={fileRef} type="file" accept="video/*" className="hidden"
