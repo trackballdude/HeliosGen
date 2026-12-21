@@ -43,6 +43,7 @@ import CanvasToolbar from "./CanvasToolbar";
 import AddNodeMenu from "./AddNodeMenu";
 import ShareModal from "./ShareModal";
 import { MessageSquare, Sparkles, Clapperboard } from "lucide-react";
+import { isConnectionAllowed } from "@/lib/workflowSchema";
 
 const DEMO_MODE = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
 
@@ -989,110 +990,7 @@ export default function WorkflowCanvas() {
 
   // prompt handle: only promptNode; 1 connection max. image handle: up to 14 (nano-banana-2 limit).
   const isValidConnection = useCallback(
-    (connection: Connection | Edge) => {
-      // Prevent self-loops
-      if (connection.source === connection.target) return false;
-
-      const source = nodes.find((n) => n.id === connection.source);
-      const target = nodes.find((n) => n.id === connection.target);
-
-      // Ref nodes are pure sources — nothing functional can connect into them.
-      // Exception: the decorative input handles accept any wire but do nothing with it.
-      if (target?.type === "imageInputNode" || target?.type === "videoInputNode") {
-        return connection.targetHandle === "decorativeText" || connection.targetHandle === "decorativeImage";
-      }
-
-      // Prompt handles only accept text-producing nodes
-      if (
-        connection.targetHandle === "prompt" &&
-        source?.type !== "promptNode" &&
-        source?.type !== "assistantNode"
-      ) return false;
-
-      // videoRef handle only accepts video nodes
-      if (connection.targetHandle === "videoRef") {
-        if (source?.type !== "videoInputNode" && source?.type !== "videoGeneratorNode") return false;
-      }
-
-      // Image/resource handles do not accept text (prompt) nodes
-      if (
-        source?.type === "promptNode" &&
-        (connection.targetHandle === "image" ||
-          connection.targetHandle === "resource" ||
-          connection.targetHandle === "startFrame" ||
-          connection.targetHandle === "endFrame" ||
-          connection.targetHandle === "videoRef")
-      ) return false;
-
-      if (target?.type === "generateNode") {
-        if (connection.targetHandle === "prompt") {
-          const taken = edges.some(
-            (e) => e.target === connection.target && e.targetHandle === "prompt"
-          );
-          if (taken) return false;
-        }
-        if (connection.targetHandle === "image") {
-          const count = edges.filter(
-            (e) => e.target === connection.target && e.targetHandle === "image"
-          ).length;
-          if (count >= 14) return false;
-
-          // Same image source cannot be connected twice to the same node
-          const duplicate = edges.some(
-            (e) =>
-              e.source === connection.source &&
-              e.target === connection.target &&
-              e.targetHandle === "image"
-          );
-          if (duplicate) return false;
-        }
-      }
-
-      // Video generator: prompt/startFrame/endFrame accept 1 each; resource accepts up to 3
-      if (target?.type === "videoGeneratorNode") {
-        const videoModelId = (target.data?.videoModel as string | undefined) ?? "kling-3.0";
-        const videoCfg = VIDEO_MODELS.find((m) => m.id === videoModelId);
-        const isMotionControl = videoCfg?.apiInput.useMotionControl === true;
-
-        // Only allow handles that the selected model actually supports
-        if (connection.targetHandle && !videoCfg?.handles.includes(connection.targetHandle as never)) {
-          return false;
-        }
-
-        if (
-          connection.targetHandle === "prompt" ||
-          connection.targetHandle === "startFrame" ||
-          connection.targetHandle === "endFrame"
-        ) {
-          const taken = edges.some(
-            (e) => e.target === connection.target && e.targetHandle === connection.targetHandle
-          );
-          if (taken) return false;
-        }
-        if (connection.targetHandle === "resource") {
-          // Motion control uses videoRef instead — resource is blocked above via handles check
-          const maxResources = isMotionControl ? 0 : 3;
-          const count = edges.filter(
-            (e) => e.target === connection.target && e.targetHandle === "resource"
-          ).length;
-          if (count >= maxResources) return false;
-          // Same source can't connect twice via resource
-          const dup = edges.some(
-            (e) => e.source === connection.source && e.target === connection.target && e.targetHandle === "resource"
-          );
-          if (dup) return false;
-        }
-        if (connection.targetHandle === "videoRef") {
-          // Motion control: only 1 reference video allowed
-          const taken = edges.some(
-            (e) => e.target === connection.target && e.targetHandle === "videoRef"
-          );
-          if (taken) return false;
-        }
-      }
-
-      return true;
-    },
+    (connection: Connection | Edge) => isConnectionAllowed(connection, nodes, edges),
     [nodes, edges]
   );
 

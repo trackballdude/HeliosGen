@@ -3,8 +3,8 @@
   "name": "heliosgen",
   "display_name": "HeliosGen",
   "version": "0.1.0",
-  "description": "Generate images and videos with HeliosGen from Claude Desktop.",
-  "long_description": "Connects Claude Desktop on this computer to your HeliosGen account. Claude can list the available models, start image and video generations, and check on running jobs. Everything runs under your own HeliosGen account and credits.",
+  "description": "Read your HeliosGen workflows, node types and models from Claude Desktop.",
+  "long_description": "Connects Claude Desktop on this computer to your HeliosGen account. Claude can list and read your workflows, see every node type with its inputs, outputs and settings, and look up the image and video models and their options. It only sees your own workflows, using a key you create for this computer and can revoke at any time in HeliosGen under Settings → MCP.",
   "author": {
     "name": "HeliosGen"
   },
@@ -13,7 +13,9 @@
     "entry_point": "server/index.js",
     "mcp_config": {
       "command": "node",
-      "args": ["${__dirname}/server/index.js"],
+      "args": [
+        "${__dirname}/server/index.js"
+      ],
       "env": {
         "HELIOSGEN_URL": "${user_config.heliosgen_url}",
         "HELIOSGEN_API_KEY": "${user_config.api_key}"
@@ -36,9 +38,31 @@
     }
   },
   "compatibility": {
-    "platforms": ["darwin", "win32", "linux"],
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ],
     "runtimes": {
       "node": ">=18.0.0"
     }
-  }
+  },
+  "tools": [
+    {
+      "name": "list_workflows",
+      "description": "List your workflows"
+    },
+    {
+      "name": "get_workflow",
+      "description": "Read one workflow's nodes and connections"
+    },
+    {
+      "name": "list_node_types",
+      "description": "Node types with their inputs, outputs and settings"
+    },
+    {
+      "name": "list_models",
+      "description": "Image and video models and their options"
+    }
+  ]
 }

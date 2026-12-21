@@ -69,4 +69,3 @@ next-env.d.ts
 
 # Claude Desktop extension (mcp-extension/): dependencies and the built bundle
 /mcp-extension/node_modules
-/public/downloads/heliosgen.mcpb
