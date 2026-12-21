@@ -25,6 +25,20 @@ const nextConfig: NextConfig = {
   outputFileTracingExcludes: {
     "/**": ["src-tauri/**/*"],
   },
+  // Serve the Claude Desktop extension as a plain file download. It's a zip
+  // inside, and some browsers would otherwise unzip or rename it.
+  async headers() {
+    return [
+      {
+        source: "/downloads/:file*.mcpb",
+        headers: [
+          { key: "Content-Type", value: "application/octet-stream" },
+          { key: "Content-Disposition", value: 'attachment; filename="heliosgen.mcpb"' },
+          { key: "X-Content-Type-Options", value: "nosniff" },
+        ],
+      },
+    ];
+  },
   images: {
     remotePatterns: [
       { protocol: "https", hostname: "*.r2.dev" },

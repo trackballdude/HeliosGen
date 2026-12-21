@@ -1311,7 +1311,7 @@ function McpPanel() {
 
   const steps = [
     { title: "Download the extension", body: "Save the HeliosGen extension file to this computer." },
-    { title: "Open it with Claude Desktop", body: "Double-click the file, then choose Install in the dialog Claude Desktop shows." },
+    { title: "Install it in Claude Desktop", body: "In Claude Desktop, open Settings → Extensions and drag the file onto that page (or use Advanced settings → Install Extension…), then choose Install. Double-clicking the file also works where your system links .mcpb files to Claude." },
     { title: "Connect your account", body: "In the extension's settings, enter this HeliosGen's URL and a key created below for this computer." },
   ];
 
