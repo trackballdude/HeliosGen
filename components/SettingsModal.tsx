@@ -1312,7 +1312,7 @@ function McpPanel() {
   const steps = [
     { title: "Download the extension", body: "Save the HeliosGen extension file to this computer." },
     { title: "Open it with Claude Desktop", body: "Double-click the file, then choose Install in the dialog Claude Desktop shows." },
-    { title: "Connect your account", body: "In the extension's settings, enter your HeliosGen URL and the API key for this computer." },
+    { title: "Connect your account", body: "In the extension's settings, enter this HeliosGen's URL and a key created below for this computer." },
   ];
 
   return (
@@ -1429,6 +1429,254 @@ function McpPanel() {
           ))}
         </ol>
       </div>
+
+      <McpKeysCard />
+    </div>
+  );
+}
+
+/* ─── MCP keys ─────────────────────────────────────────────────────────────── */
+
+interface McpKeyInfo {
+  id: string;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  last_used_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+function defaultKeyName(): string {
+  if (typeof navigator === "undefined") return "Claude Desktop";
+  const ua = navigator.userAgent;
+  const os = /Mac/i.test(ua) ? "Mac" : /Windows/i.test(ua) ? "Windows" : /Linux/i.test(ua) ? "Linux" : "computer";
+  return `Claude Desktop – ${os}`;
+}
+
+function formatWhen(iso: string | null): string {
+  if (!iso) return "never";
+  const d = new Date(iso);
+  const mins = Math.round((Date.now() - d.getTime()) / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  if (mins < 60 * 24) return `${Math.round(mins / 60)} h ago`;
+  return d.toLocaleDateString();
+}
+
+async function mcpKeysFetch(method: "GET" | "POST" | "DELETE", query = "", body?: unknown) {
+  const { data: { session } } = await createClient().auth.getSession();
+  const headers: Record<string, string> = {};
+  if (session?.access_token) headers["Authorization"] = `Bearer ${session.access_token}`;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const res = await fetch(`/api/mcp-keys${query}`, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((json as { error?: string }).error ?? `Request failed (${res.status})`);
+  return json;
+}
+
+function McpKeysCard() {
+  const guest = process.env.NEXT_PUBLIC_GUEST_MODE === "true";
+  const [keys, setKeys]           = useState<McpKeyInfo[] | null>(null);
+  const [error, setError]         = useState<string | null>(null);
+  const [name, setName]           = useState(defaultKeyName);
+  const [creating, setCreating]   = useState(false);
+  const [newKey, setNewKey]       = useState<string | null>(null);
+  const [copied, setCopied]       = useState<"key" | "url" | null>(null);
+  const [revoking, setRevoking]   = useState<string | null>(null);
+  const serverUrl = typeof window === "undefined" ? "" : window.location.origin;
+
+  const load = useCallback(async () => {
+    try {
+      const json = await mcpKeysFetch("GET");
+      setKeys((json.keys as McpKeyInfo[]) ?? []);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setKeys([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (guest) return;
+    let cancelled = false;
+    (async () => { if (!cancelled) await load(); })();
+    return () => { cancelled = true; };
+  }, [guest, load]);
+
+  async function create() {
+    if (!name.trim() || creating) return;
+    setCreating(true);
+    setError(null);
+    try {
+      const json = await mcpKeysFetch("POST", "", { name: name.trim(), scopes: ["read"] });
+      setNewKey(json.key as string);
+      setCopied(null);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function revoke(id: string) {
+    setRevoking(id);
+    setError(null);
+    try {
+      await mcpKeysFetch("DELETE", `?id=${encodeURIComponent(id)}`);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRevoking(null);
+    }
+  }
+
+  async function copy(text: string, what: "key" | "url") {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(what);
+      setTimeout(() => setCopied((c) => (c === what ? null : c)), 1500);
+    } catch { /* clipboard blocked: the text is still selectable */ }
+  }
+
+  const card: React.CSSProperties = {
+    display: "flex", flexDirection: "column", gap: "14px", padding: "16px",
+    background: "rgba(255,255,255,0.02)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "12px",
+  };
+  const button: React.CSSProperties = {
+    padding: "7px 14px", borderRadius: "7px", border: "none", cursor: "pointer",
+    background: "rgba(255,255,255,0.1)", color: "rgba(255,255,255,0.85)",
+    fontSize: "12px", fontWeight: 500, whiteSpace: "nowrap",
+  };
+  const mono: React.CSSProperties = {
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: "11px",
+    color: "rgba(255,255,255,0.8)", wordBreak: "break-all",
+  };
+
+  const active = (keys ?? []).filter((k) => !k.revoked_at);
+
+  return (
+    <div style={card}>
+      <div>
+        <div style={{ fontSize: "13px", fontWeight: 600, color: "rgba(255,255,255,0.85)" }}>Keys</div>
+        <div style={{ fontSize: "11px", color: "rgba(255,255,255,0.3)", marginTop: "3px", lineHeight: 1.5 }}>
+          A key lets Claude Desktop on one computer read your workflows, node types and models. It only works with
+          the extension, not for signing in, and you can revoke it at any time.
+        </div>
+      </div>
+
+      {guest ? (
+        <div style={{ fontSize: "11px", color: "rgba(255,255,255,0.4)" }}>
+          MCP keys need a HeliosGen account; they aren&apos;t available in guest mode.
+        </div>
+      ) : (
+        <>
+          {/* Create */}
+          <div style={{ display: "flex", gap: "8px" }}>
+            <input
+              id="settings-mcp-key-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") create(); }}
+              placeholder="Name, e.g. the computer it's for"
+              maxLength={100}
+              style={{
+                flex: 1, minWidth: 0, padding: "7px 10px", borderRadius: "7px", fontSize: "12px",
+                background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)",
+                color: "rgba(255,255,255,0.85)", outline: "none",
+              }}
+            />
+            <button
+              id="settings-mcp-key-create"
+              onClick={create}
+              disabled={creating || !name.trim()}
+              style={{ ...button, opacity: creating || !name.trim() ? 0.5 : 1 }}
+            >
+              {creating ? "Creating…" : "Create key"}
+            </button>
+          </div>
+
+          {/* New key, shown once */}
+          {newKey && (
+            <div
+              id="settings-mcp-new-key"
+              style={{
+                display: "flex", flexDirection: "column", gap: "10px", padding: "12px",
+                borderRadius: "9px", background: "rgba(45,212,191,0.06)", border: "1px solid rgba(45,212,191,0.25)",
+              }}
+            >
+              <div style={{ fontSize: "11px", color: "rgba(255,255,255,0.6)", lineHeight: 1.5 }}>
+                Copy this key into the extension&apos;s settings now. <strong>It won&apos;t be shown again.</strong>
+              </div>
+              {([["HeliosGen URL", serverUrl, "url"], ["API key", newKey, "key"]] as const).map(([label, value, what]) => (
+                <div key={what} style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: "10px", color: "rgba(255,255,255,0.35)", marginBottom: "2px" }}>{label}</div>
+                    <div style={mono}>{value}</div>
+                  </div>
+                  <button onClick={() => copy(value, what)} style={{ ...button, padding: "5px 10px", fontSize: "11px" }}>
+                    {copied === what ? "Copied" : "Copy"}
+                  </button>
+                </div>
+              ))}
+              <button
+                onClick={() => setNewKey(null)}
+                style={{ ...button, alignSelf: "flex-end", background: "transparent", color: "rgba(255,255,255,0.45)", padding: "2px 4px" }}
+              >
+                Done
+              </button>
+            </div>
+          )}
+
+          {error && <div style={{ fontSize: "11px", color: "rgba(248,113,113,0.9)" }}>{error}</div>}
+
+          {/* Existing keys */}
+          {keys === null ? (
+            <div style={{ height: "34px", borderRadius: "7px", background: "rgba(255,255,255,0.04)", animation: "skeleton-pulse 1.4s ease-in-out infinite" }} />
+          ) : active.length === 0 ? (
+            <div style={{ fontSize: "11px", color: "rgba(255,255,255,0.3)" }}>No keys yet.</div>
+          ) : (
+            <ul id="settings-mcp-key-list" style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: "6px" }}>
+              {active.map((k) => (
+                <li
+                  key={k.id}
+                  style={{
+                    display: "flex", alignItems: "center", gap: "10px", padding: "8px 10px", borderRadius: "8px",
+                    background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.06)",
+                  }}
+                >
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: "12px", color: "rgba(255,255,255,0.8)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {k.name}
+                    </div>
+                    <div style={{ fontSize: "10px", color: "rgba(255,255,255,0.3)", marginTop: "1px" }}>
+                      <span style={{ fontFamily: "ui-monospace, monospace" }}>{k.key_prefix}…</span>
+                      {" · "}{k.scopes.join(", ")}
+                      {" · created "}{formatWhen(k.created_at)}
+                      {" · last used "}{formatWhen(k.last_used_at)}
+                      {k.expires_at && Date.parse(k.expires_at) <= Date.now() && (
+                        <span style={{ color: "rgba(248,113,113,0.8)" }}>{" · expired"}</span>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => revoke(k.id)}
+                    disabled={revoking === k.id}
+                    style={{ ...button, padding: "5px 10px", fontSize: "11px", background: "rgba(248,113,113,0.1)", color: "rgba(248,113,113,0.9)" }}
+                  >
+                    {revoking === k.id ? "Revoking…" : "Revoke"}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
     </div>
   );
 }
