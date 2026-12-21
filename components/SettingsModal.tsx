@@ -1312,7 +1312,7 @@ function McpPanel() {
   const steps = [
     { title: "Download the extension", body: "Save the HeliosGen extension file to this computer." },
     { title: "Open it with Claude Desktop", body: "Double-click the file, then choose Install in the dialog Claude Desktop shows." },
-    { title: "Connect your account", body: "On first use, a browser window asks you to allow Claude Desktop on this computer to use HeliosGen." },
+    { title: "Connect your account", body: "In the extension's settings, enter your HeliosGen URL and the API key for this computer." },
   ];
 
   return (
