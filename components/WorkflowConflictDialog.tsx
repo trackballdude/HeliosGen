@@ -56,7 +56,9 @@ export default function WorkflowConflictDialog({
         }}
       >
         <h2 id="workflow-conflict-title" style={{ margin: 0, fontSize: "15px", fontWeight: 600, color: "rgba(255,255,255,0.92)" }}>
-          {c.kind === "merge" ? `“${c.name}” was changed elsewhere` : `“${c.name}” was deleted elsewhere`}
+          {c.kind === "merge" ? `“${c.name}” was changed elsewhere`
+            : c.kind === "unsynced" ? `“${c.name}” has unsaved changes from earlier`
+            : `“${c.name}” was deleted elsewhere`}
         </h2>
 
         {c.kind === "merge" ? (
@@ -76,6 +78,11 @@ export default function WorkflowConflictDialog({
               ))}
             </ul>
           </>
+        ) : c.kind === "unsynced" ? (
+          <p style={{ margin: 0, fontSize: "12px", lineHeight: 1.55, color: "rgba(255,255,255,0.5)" }}>
+            This browser has changes to this workflow that weren&apos;t saved last time, but it has been
+            changed elsewhere since then (another tab, device or Claude). You&apos;re seeing your version.
+          </p>
         ) : (
           <p style={{ margin: 0, fontSize: "12px", lineHeight: 1.55, color: "rgba(255,255,255,0.5)" }}>
             This workflow was deleted in another tab, on another device or by Claude, but this tab has
@@ -83,14 +90,14 @@ export default function WorkflowConflictDialog({
           </p>
         )}
 
-        {c.kind === "merge" && (
+        {c.kind !== "deleted" && (
           <p style={{ margin: 0, fontSize: "11px", color: "rgba(255,255,255,0.3)" }}>
             Generations running in this tab are kept whichever you choose.
           </p>
         )}
 
         <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end", flexWrap: "wrap" }}>
-          {c.kind === "merge"
+          {c.kind !== "deleted"
             ? [button("Use theirs", "theirs"), button("Save mine as a copy", "copy"), button("Keep mine", "mine", true)]
             : [button("Delete it", "theirs"), button("Keep it", "mine", true)]}
         </div>

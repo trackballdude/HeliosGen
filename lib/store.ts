@@ -111,6 +111,13 @@ export interface Space {
   isPublic?: boolean;
 }
 
+export interface SyncMeta {
+  /** Server version last loaded or saved (0 = never on the server). */
+  version: number;
+  /** True if there are local edits the server hasn't confirmed yet. */
+  dirty: boolean;
+}
+
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
 function makeSpace(name: string, partial?: Partial<Space>): Space {
@@ -175,6 +182,12 @@ interface WorkflowStore {
   activeSpaceId: string;
   /** Ids of spaces the user deleted that haven't been deleted on the server yet. */
   deletedSpaceIds: string[];
+  /**
+   * Per workflow: the server version this browser last synced, and whether it
+   * has edits not confirmed saved yet. Persisted, so the next startup can tell
+   * unsaved work apart from a stale cached copy. Maintained by useSpaceSync.
+   */
+  syncMeta: Record<string, SyncMeta>;
 
   // ── Live state (mirrors the active space; kept in sync on every mutation)
   nodes:        Node<NodeData>[];
@@ -197,6 +210,8 @@ interface WorkflowStore {
   deleteSpace:    (id: string)   => void;
   /** Called by the sync once these deletions are confirmed by the server. */
   ackDeletedSpaces: (ids: string[]) => void;
+  /** Merge updates into syncMeta; null removes an entry. */
+  updateSyncMeta: (updates: Record<string, SyncMeta | null>) => void;
   duplicateSpace: (id: string)   => void;
   setSpacePublic: (id: string, isPublic: boolean) => void;
 
@@ -232,7 +247,8 @@ interface WorkflowStore {
   sidebarCollapsed:          boolean;
   setSidebarCollapsed:       (v: boolean) => void;
   saveViewport: (viewport: { x: number; y: number; zoom: number }) => void;
-  loadSpacesFromDB: (spaces: Space[]) => void;
+  /** Replace the workflow list after the startup reconcile with the server. */
+  setSpacesFromSync: (spaces: Space[], preferredActiveId?: string) => void;
   /**
    * Apply workflows changed or deleted elsewhere (another tab, device, or MCP).
    * The caller filters out workflows with unsaved local edits.
@@ -261,6 +277,7 @@ export const useWorkflowStore = create<WorkflowStore>()(
         spaces:        [defaultSpace],
         activeSpaceId: defaultSpace.id,
         deletedSpaceIds: [],
+        syncMeta:      {},
 
         nodes:        [],
         edges:        [],
@@ -369,6 +386,16 @@ export const useWorkflowStore = create<WorkflowStore>()(
               edges:         next.edges,
               nodeCounters:  next.nodeCounters,
             };
+          }),
+
+        updateSyncMeta: (updates) =>
+          set((s) => {
+            const next = { ...s.syncMeta };
+            for (const [id, meta] of Object.entries(updates)) {
+              if (meta) next[id] = meta;
+              else delete next[id];
+            }
+            return { syncMeta: next };
           }),
 
         ackDeletedSpaces: (ids) =>
@@ -657,47 +684,20 @@ export const useWorkflowStore = create<WorkflowStore>()(
             ),
           })),
 
-        loadSpacesFromDB: (dbSpaces) =>
+        setSpacesFromSync: (spaces, preferredActiveId) =>
           set((s) => {
-            if (!dbSpaces.length) return {};
-
-            // Build a lookup of local spaces by id
-            const localById = new Map(s.spaces.map((sp) => [sp.id, sp]));
-
-            // For each DB space, prefer whichever version is newer (local wins on tie).
-            // Always take isPublic from DB — it's set server-side via the publish API
-            // and the DB is the authoritative source for it.
-            const merged = dbSpaces.map((dbSp) => {
-              const local = localById.get(dbSp.id);
-              if (!local) return dbSp;
-              const localTs = local.updatedAt ?? local.createdAt ?? 0;
-              const dbTs    = dbSp.updatedAt  ?? dbSp.createdAt  ?? 0;
-              const base = localTs >= dbTs ? local : dbSp;
-              return { ...base, isPublic: dbSp.isPublic };
-            });
-
-            // Add local-only spaces (not yet in DB).
-            // Always keep the active space (it may have just been created and is empty).
-            // Skip other empty spaces — those are initialization placeholders.
-            const dbIds = new Set(dbSpaces.map((sp) => sp.id));
-            for (const sp of s.spaces) {
-              if (!dbIds.has(sp.id)) {
-                if (sp.id === s.activeSpaceId || sp.nodes.length > 0 || sp.edges.length > 0) {
-                  merged.push(sp);
-                }
-              }
-            }
-
-            // If the current active space isn't in the merged set (e.g. it was an
-            // empty placeholder), fall back to the first real DB space.
-            const activeId = merged.find((sp) => sp.id === s.activeSpaceId)?.id ?? merged[0].id;
-            const active   = merged.find((sp) => sp.id === activeId)!;
+            const list = spaces.length ? spaces : [makeSpace("Space 1")];
+            const wanted = preferredActiveId ?? s.activeSpaceId;
+            const active = list.find((sp) => sp.id === wanted) ?? list[0];
+            const current = s.spaces.find((sp) => sp.id === s.activeSpaceId);
+            const sameActive = active.id === s.activeSpaceId && current === active;
             return {
-              spaces:        merged,
-              activeSpaceId: activeId,
+              spaces:        list,
+              activeSpaceId: active.id,
               nodes:         active.nodes,
               edges:         active.edges,
               nodeCounters:  active.nodeCounters,
+              ...(sameActive ? {} : { undoStack: [], redoStack: [] }),
             };
           }),
 
@@ -738,6 +738,7 @@ export const useWorkflowStore = create<WorkflowStore>()(
             spaces:        [fresh],
             activeSpaceId: fresh.id,
             deletedSpaceIds: [],
+            syncMeta:      {},
             nodes:         [],
             edges:         [],
             nodeCounters:  {},
@@ -794,6 +795,7 @@ export const useWorkflowStore = create<WorkflowStore>()(
         })),
         activeSpaceId: s.activeSpaceId,
         deletedSpaceIds: s.deletedSpaceIds,
+        syncMeta:        s.syncMeta,
         // Also persist the live copies so a page refresh rehydrates correctly
         nodes: s.nodes.map((n) => ({
           ...n,
@@ -821,6 +823,10 @@ export const useWorkflowStore = create<WorkflowStore>()(
         // Ensure deletedSpaceIds exists for old stored data
         if (!state.deletedSpaceIds) {
           state.deletedSpaceIds = [];
+        }
+        // Caches from before sync metadata existed: no entries (see useSpaceSync startup).
+        if (!state.syncMeta) {
+          state.syncMeta = {};
         }
         // If there are no spaces (old format), migrate
         if (!state.spaces || state.spaces.length === 0) {

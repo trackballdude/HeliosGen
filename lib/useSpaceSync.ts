@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useWorkflowStore, Space } from "./store";
+import { useWorkflowStore, Space, type SyncMeta } from "./store";
 import { createClient } from "./supabase/client";
 import { SYNC_NOW_EVENT, requestWorkflowSync } from "./workflowSyncBus";
 import { hasBusyNodes, isNodeBusy, mergeSpaces, type MergeConflict } from "./workflowMerge";
@@ -139,8 +139,10 @@ type SaveOutcome =
 /* ── Conflicts shown to the user ─────────────────────────────────────────────── */
 
 export type SyncConflict =
-  | { kind: "merge";   spaceId: string; name: string; conflicts: MergeConflict[]; theirs: Space; version: number }
-  | { kind: "deleted"; spaceId: string; name: string };
+  | { kind: "merge";    spaceId: string; name: string; conflicts: MergeConflict[]; theirs: Space; version: number }
+  /** Unsaved edits from an earlier session, but the server copy changed since. */
+  | { kind: "unsynced"; spaceId: string; name: string; theirs: Space; version: number }
+  | { kind: "deleted";  spaceId: string; name: string };
 
 export type ConflictChoice = "mine" | "theirs" | "copy";
 
@@ -160,7 +162,6 @@ export { requestWorkflowSync };
 
 export function useSpaceSync() {
   const spaces          = useWorkflowStore((s) => s.spaces);
-  const loadSpacesFromDB = useWorkflowStore((s) => s.loadSpacesFromDB);
 
   const [status,       setStatus]       = useState<SyncStatus>("idle");
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
@@ -216,13 +217,6 @@ export function useSpaceSync() {
   const dropBase = (id: string) => {
     baseRef.current.delete(id);
     savedObjRef.current.delete(id);
-  };
-
-  const seedBaseline = (fetched: Fetched) => {
-    baseRef.current = new Map();
-    savedObjRef.current = new Map();
-    for (const sp of fetched.spaces) setBase(sp, fetched.versions.get(sp.id) ?? 1);
-    loadedForRef.current = fetched.owner;
   };
 
   const markSynced = () => {
@@ -309,14 +303,92 @@ export function useSpaceSync() {
     dropBase(id);
   };
 
+  // ── Keep the persisted sync record (store.syncMeta) in step ─────────────────
+  // Per workflow: the version the base came from, and whether there are local
+  // edits the server hasn't confirmed. Recomputed after every load/save/refresh.
+  const refreshMeta = () => {
+    const st = useWorkflowStore.getState();
+    const updates: Record<string, SyncMeta | null> = {};
+    const present = new Set(st.spaces.map((sp) => sp.id));
+    for (const sp of st.spaces) {
+      if (pausedRef.current.has(sp.id)) continue; // keeps its record until resolved
+      const base = baseRef.current.get(sp.id);
+      const next: SyncMeta = {
+        version: base?.version ?? 0,
+        dirty:   base ? isLocallyChanged(sp) : sp.nodes.length > 0,
+      };
+      const cur = st.syncMeta[sp.id];
+      if (!cur || cur.version !== next.version || cur.dirty !== next.dirty) updates[sp.id] = next;
+    }
+    for (const id of Object.keys(st.syncMeta)) {
+      if (!present.has(id) && !st.deletedSpaceIds.includes(id)) updates[id] = null;
+    }
+    if (Object.keys(updates).length) st.updateSyncMeta(updates);
+  };
+
   // ── Load from the server; returns false if it couldn't be loaded ────────────
+  // Reconciles this browser's cached workflows with the server using the
+  // persisted sync record, not timestamps:
+  //   • no unsaved edits here            → the server copy
+  //   • unsaved edits, server unchanged  → keep them; they're saved normally
+  //   • unsaved edits, server moved on   → keep them visible and ask (conflict)
+  //   • was on the server, now gone      → deleted elsewhere: drop it (or ask, if
+  //                                        it has unsaved edits / running tasks)
+  //   • never on the server              → new here: keep and upload it
+  // Caches from before the sync record existed have no entries; their copies of
+  // server workflows are treated as having no unsaved edits.
   const load = useCallback(async (): Promise<boolean> => {
     const fetched = await fetchServerSpaces();
     if (!fetched) return false;
-    if (fetched.spaces.length) loadSpacesFromDB(fetched.spaces);
-    seedBaseline(fetched);
+
+    const st = useWorkflowStore.getState();
+    const pendingDel = new Set(st.deletedSpaceIds);
+    const localById  = new Map(st.spaces.map((sp) => [sp.id, sp]));
+    const serverIds  = new Set(fetched.spaces.map((sp) => sp.id));
+    const result: Space[] = [];
+    const raised: SyncConflict[] = [];
+
+    baseRef.current = new Map();
+    savedObjRef.current = new Map();
     pausedRef.current = new Set();
-    setConflicts([]);
+
+    for (const sp of fetched.spaces) {
+      const version = fetched.versions.get(sp.id) ?? 1;
+      setBase(sp, version);
+      if (pendingDel.has(sp.id)) continue; // deleted here; the delete is sent next
+      const local = localById.get(sp.id);
+      const meta  = st.syncMeta[sp.id];
+      if (!local || !meta?.dirty) {
+        result.push(sp);
+        savedObjRef.current.set(sp.id, sp);
+        continue;
+      }
+      result.push(local); // unsaved edits from earlier: keep them
+      if (meta.version !== version) {
+        raised.push({ kind: "unsynced", spaceId: sp.id, name: local.name, theirs: sp, version });
+      }
+    }
+
+    for (const local of st.spaces) {
+      if (serverIds.has(local.id) || pendingDel.has(local.id)) continue;
+      const meta = st.syncMeta[local.id];
+      if (meta && meta.version > 0) {
+        // It was on the server before, so it was deleted elsewhere.
+        if (meta.dirty || hasBusyNodes(local)) {
+          result.push(local);
+          raised.push({ kind: "deleted", spaceId: local.id, name: local.name });
+        }
+        continue;
+      }
+      // Never saved: new here. Empty ones are placeholders, except the open one.
+      if (local.nodes.length > 0 || local.id === st.activeSpaceId) result.push(local);
+    }
+
+    st.setSpacesFromSync(result);
+    loadedForRef.current = fetched.owner;
+    for (const c of raised) pausedRef.current.add(c.spaceId);
+    setConflicts(raised);
+    refreshMeta();
     markSynced();
     return true;
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -456,6 +528,7 @@ export function useSpaceSync() {
       }
       for (const id of deletes) dropBase(id);
       if (deletes.length) useWorkflowStore.getState().ackDeletedSpaces(deletes);
+      refreshMeta();
       markSynced();
     } catch {
       dirtyRef.current = true;
@@ -514,6 +587,7 @@ export function useSpaceSync() {
       for (const id of [...baseRef.current.keys()]) {
         if (!serverIds.has(id) && !pausedRef.current.has(id)) handleRemoteDeletion(id);
       }
+      refreshMeta();
       if (dirtyRef.current && !timerRef.current) timerRef.current = setTimeout(save, IMMEDIATE_MS);
     } finally {
       refreshingRef.current = false;
@@ -576,9 +650,12 @@ export function useSpaceSync() {
 
     pausedRef.current.delete(spaceId);
     setConflicts((list) => list.filter((x) => x.spaceId !== spaceId));
+    refreshMeta();
     dirtyRef.current = true;
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(save, IMMEDIATE_MS);
+  // refreshMeta only reads refs and the store, so it can't go stale.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conflicts, save]);
 
   // ── Immediate sync (bypasses debounce + rate-limit) ──────────────────────────
@@ -597,6 +674,24 @@ export function useSpaceSync() {
     const delay = immediateRef.current ? IMMEDIATE_MS : DEBOUNCE_MS;
     timerRef.current = setTimeout(save, delay);
   }, [save]);
+
+  // Record "has unsaved edits" the moment a workflow changes, so it survives the
+  // tab closing before the save. Identity check only: cheap on every keystroke.
+  // Cleared by refreshMeta() once a save confirms the server matches.
+  useEffect(() => {
+    if (!hydrated || !loadedForRef.current) return;
+    const st = useWorkflowStore.getState();
+    const updates: Record<string, SyncMeta> = {};
+    for (const sp of spaces) {
+      if (savedObjRef.current.get(sp.id) === sp) continue;
+      const meta = st.syncMeta[sp.id];
+      if (meta?.dirty) continue;
+      const base = baseRef.current.get(sp.id);
+      if (!base && sp.nodes.length === 0) continue; // empty placeholder
+      updates[sp.id] = { version: meta?.version ?? base?.version ?? 0, dirty: true };
+    }
+    if (Object.keys(updates).length) st.updateSyncMeta(updates);
+  }, [spaces, hydrated]);
 
   useEffect(() => {
     if (!hydrated) return;
