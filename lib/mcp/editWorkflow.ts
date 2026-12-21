@@ -14,6 +14,7 @@ import { MODEL_GROUPS } from "@/lib/models";
 import { edgeStyle } from "@/lib/edgeStyles";
 import { isNodeBusy } from "@/lib/workflowMerge";
 import { getNodeLabel, getNodeTypeSpec, isConnectionAllowed, type PortSpec } from "@/lib/workflowSchema";
+import type { MediaKind } from "@/lib/mcp/media";
 
 export class EditError extends Error {}
 
@@ -203,7 +204,24 @@ function edgeId(source: string, sourceHandle: string | null, target: string, tar
 
 // ── Apply ────────────────────────────────────────────────────────────────────
 
-export function applyOperations(name: string, input: StoredData, operations: unknown): EditResult {
+/** The URLs of every set_media operation in a batch, so the caller can check they're the user's own. */
+export function mediaUrlsIn(operations: unknown): string[] {
+  if (!Array.isArray(operations)) return [];
+  return [...new Set(operations
+    .filter((o) => isObj(o) && o.op === "set_media" && typeof o.url === "string")
+    .map((o) => (o as { url: string }).url))];
+}
+
+/**
+ * @param ownedMedia the user's own assets among this batch's set_media URLs, with their kind
+ *   (checked by the caller against the database; anything missing is refused).
+ */
+export function applyOperations(
+  name: string,
+  input: StoredData,
+  operations: unknown,
+  ownedMedia: Map<string, MediaKind> = new Map(),
+): EditResult {
   if (!Array.isArray(operations) || operations.length === 0) throw new EditError('"operations" must be a non-empty list');
   if (operations.length > MAX_OPERATIONS) throw new EditError(`At most ${MAX_OPERATIONS} operations per call`);
 
@@ -277,7 +295,8 @@ export function applyOperations(name: string, input: StoredData, operations: unk
         const style = INPUT_TYPES.has(type) ? { width: size.w } : { width: size.w, height: size.h };
         nodes.push({ id, type, position: pos, style, data });
         if (ref) created[ref] = id;
-        summary.push(`Added ${data.label} (${id})` + (INPUT_TYPES.has(type) ? " — empty: the user adds the file in the editor" : ""));
+        summary.push(`Added ${data.label} (${id})` +
+          (INPUT_TYPES.has(type) ? " — empty until a file is set (set_media) or dropped in by the user" : ""));
         break;
       }
 
@@ -380,6 +399,32 @@ export function applyOperations(name: string, input: StoredData, operations: unk
         break;
       }
 
+      case "set_media": {
+        const node = resolve(raw.node, where);
+        notBusy(node, where);
+        if (!INPUT_TYPES.has(node.type ?? "")) {
+          throw new EditError(`${where}: set_media works on Image and Video nodes; ${nameOf(node)} is a ${node.type}`);
+        }
+        const url = str(raw.url, `${where}: "url"`, 2000);
+        const kind = ownedMedia.get(url);
+        if (!kind) {
+          throw new EditError(`${where}: "${url}" isn't one of the user's HeliosGen files. ` +
+            "Use a URL from list_assets, or upload a file first with upload_file");
+        }
+        const wanted: MediaKind = node.type === "videoInputNode" ? "video" : "image";
+        if (kind !== wanted) throw new EditError(`${where}: that file is a ${kind}, but ${nameOf(node)} takes a ${wanted}`);
+
+        const d = { ...node.data };
+        // Drop everything derived from the previous file; the editor recomputes it.
+        for (const k of ["uploadError", "hasError", "imageNaturalRatio", "videoAspectRatio", "trimStart", "trimEnd",
+          "capturedFrameUrl", "capturedFrameBlurUrl", "eagerStartFrameUrl", "eagerEndFrameUrl"]) delete d[k];
+        if (kind === "image") { d.inputImage = url; d.r2Url = url; }
+        else d.videoUrl = url;
+        node.data = d;
+        summary.push(`Set the ${kind} of ${nameOf(node)}`);
+        break;
+      }
+
       case "rename_workflow": {
         const n = str(raw.name, `${where}: "name"`, 200).trim();
         if (!n) throw new EditError(`${where}: name can't be empty`);
@@ -389,7 +434,7 @@ export function applyOperations(name: string, input: StoredData, operations: unk
       }
 
       default:
-        throw new EditError(`${where}: unknown op "${raw.op}". Use add_node, update_node, delete_node, connect, disconnect or rename_workflow`);
+        throw new EditError(`${where}: unknown op "${raw.op}". Use add_node, update_node, delete_node, connect, disconnect, set_media or rename_workflow`);
     }
   });
 

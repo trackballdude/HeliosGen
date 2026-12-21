@@ -9,7 +9,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { IMAGE_MODELS, VIDEO_MODELS } from "@/lib/modelConfig";
 import { NODE_TYPES } from "@/lib/workflowSchema";
 import type { ApiKeyScope } from "@/lib/mcp/auth";
-import { ADDABLE_TYPES, EditError, MAX_OPERATIONS, applyOperations, type StoredData } from "@/lib/mcp/editWorkflow";
+import { ADDABLE_TYPES, EditError, MAX_OPERATIONS, applyOperations, mediaUrlsIn, type StoredData } from "@/lib/mcp/editWorkflow";
+import { listAssets, ownedAssetKinds } from "@/lib/mcp/media";
 
 export interface ToolContext {
   db: SupabaseClient;
@@ -229,6 +230,31 @@ export const TOOLS: ToolDef[] = [
   },
 ];
 
+TOOLS.push({
+  name: "list_assets",
+  title: "List files",
+  description:
+    "The user's own HeliosGen files, newest first: uploads and generated results, with URL, kind (image or video) " +
+    "and, for generations, the prompt. Use a URL with edit_workflow's set_media to put a file in an Image or Video node.",
+  scope: "read",
+  readOnly: true,
+  inputSchema: {
+    type: "object",
+    properties: {
+      kind:  { type: "string", enum: ["image", "video"], description: "Only images or only videos" },
+      limit: { type: "integer", minimum: 1, maximum: 100, description: "How many (default 30)" },
+    },
+    additionalProperties: false,
+  },
+  async run({ db }, args) {
+    const kind = args.kind;
+    if (kind !== undefined && kind !== "image" && kind !== "video") throw new ToolError('"kind" must be "image" or "video"');
+    const limit = args.limit === undefined ? 30 : Number(args.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new ToolError('"limit" must be 1–100');
+    return { assets: await listAssets(db, kind, limit) };
+  },
+});
+
 // ── Edit tools (scope: edit) ─────────────────────────────────────────────────
 
 interface SaveResult { status: "saved" | "conflict" | "missing"; version?: number }
@@ -253,6 +279,7 @@ const OPERATION_HELP =
   '- {"op":"delete_node","node":id or ref} (also removes its connections)\n' +
   '- {"op":"connect","from":{"node","handle"},"to":{"node","handle"}} (handle null/omitted = the single unnamed output)\n' +
   '- {"op":"disconnect","connection":id} or {"op":"disconnect","from":{"node"},"to":{"node","handle"?}}\n' +
+  '- {"op":"set_media","node":id or ref of an Image or Video node,"url":a URL from list_assets or upload_file}\n' +
   '- {"op":"rename_workflow","name"}\n' +
   "Handles, data types and editable settings: list_node_types. Models and their options: list_models. " +
   "Nodes with a generation in progress can't be changed or deleted.";
@@ -290,9 +317,13 @@ TOOLS.push(
       if (!row) throw new ToolError(`No workflow with id "${id}"`);
       if (Number(row.version) !== base) throw new ToolError(staleMessage(Number(row.version), base));
 
+      const urls = mediaUrlsIn(args.operations);
+      if (urls.length > 20) throw new ToolError("At most 20 set_media operations per call");
+      const owned = await ownedAssetKinds(db, urls);
+
       let result;
       try {
-        result = applyOperations(row.name, (row.data ?? {}) as StoredData, args.operations);
+        result = applyOperations(row.name, (row.data ?? {}) as StoredData, args.operations, owned);
       } catch (e) {
         if (e instanceof EditError) throw new ToolError(`Nothing was changed. ${e.message}`);
         throw e;

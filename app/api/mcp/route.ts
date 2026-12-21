@@ -26,7 +26,10 @@ const INSTRUCTIONS =
   "Use list_workflows and get_workflow to read the user's workflows, list_node_types to understand " +
   "node inputs, outputs and settings, and list_models for the generation models and their options. " +
   "If this key may edit, create_workflow and edit_workflow change workflows: read the workflow first and pass " +
-  "its version, and keep edits to what the user asked for.";
+  "its version, and keep edits to what the user asked for. " +
+  "To put a file in an Image or Video node, use edit_workflow's set_media with a URL from list_assets (the user's " +
+  "uploads and generated results) or from upload_file (a file on the user's computer, when the extension offers it). " +
+  "Only upload files the user asked for.";
 
 type JsonRpcId = string | number | null;
 interface JsonRpcRequest { jsonrpc: "2.0"; id?: JsonRpcId; method: string; params?: Record<string, unknown> }
