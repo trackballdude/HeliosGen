@@ -3,11 +3,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useWorkflowStore, Space } from "./store";
 import { createClient } from "./supabase/client";
 import { SYNC_NOW_EVENT, requestWorkflowSync } from "./workflowSyncBus";
+import { hasBusyNodes, isNodeBusy, mergeSpaces, type MergeConflict } from "./workflowMerge";
 
 const DEBOUNCE_MS  = 1_500; // continuous edits (drag frames, typing): coalesce
 const IMMEDIATE_MS = 250;   // discrete edits (add/delete/connect/resize-end): near-instant, still coalesces a burst
 // `focus` and `visibilitychange` usually fire together; refresh at most once per burst.
 const REFRESH_MIN_INTERVAL_MS = 2_000;
+// While the tab is visible, check the server for changes made elsewhere this often.
+const POLL_INTERVAL_MS = 15_000;
 const GUEST = process.env.NEXT_PUBLIC_GUEST_MODE === "true";
 
 // Baseline owner key for guest mode (single local user).
@@ -18,7 +21,7 @@ function stripNodes(nodes: Space["nodes"]) {
   return nodes.map((n) => ({ ...n, data: { ...n.data, inputImage: undefined } }));
 }
 
-/** The row payload stored for a workflow (everything except id/user_id). */
+/** The row payload stored for a workflow (everything except id/user_id/version). */
 function spacePayload(sp: Space) {
   return {
     name:      sp.name,
@@ -34,22 +37,62 @@ function spacePayload(sp: Space) {
   };
 }
 
-/** Comparable snapshot of what the server holds for a workflow. */
+/** Comparable snapshot of a workflow's stored content. */
 function serializeSpace(sp: Space): string {
   return JSON.stringify(spacePayload(sp));
 }
 
+interface SpaceRow {
+  id: string;
+  name: string;
+  data: { nodes?: Space["nodes"]; edges?: Space["edges"]; nodeCounters?: Record<string, number>;
+          viewport?: Space["viewport"]; createdAt?: number; updatedAt?: number } | null;
+  is_public?: boolean | null;
+  created_at?: string;
+}
+
+function rowToSpace(row: SpaceRow): Space {
+  const created = row.created_at ? Date.parse(row.created_at) : Date.now();
+  return {
+    id:           row.id,
+    name:         row.name,
+    nodes:        row.data?.nodes        ?? [],
+    edges:        row.data?.edges        ?? [],
+    nodeCounters: row.data?.nodeCounters ?? {},
+    viewport:     row.data?.viewport,
+    createdAt:    row.data?.createdAt    ?? created,
+    updatedAt:    row.data?.updatedAt    ?? row.data?.createdAt ?? created,
+    isPublic:     row.is_public          ?? false,
+  };
+}
+
+type Fetched = { owner: string; spaces: Space[]; versions: Map<string, number> };
+
+function reportMissingMigration(message: string) {
+  if (/version|save_space/i.test(message)) {
+    console.error(
+      "[SpaceSync] The database is missing workflow versions. Run supabase-space-versions.sql " +
+      "in the Supabase SQL editor. Saving is paused until then; local edits are kept.",
+    );
+  }
+}
+
 /**
- * Fetch the current user's workflows from the server (Supabase, or the local
- * SQLite API in guest mode). Returns null when signed out or on any error.
+ * Fetch the current user's workflows and their versions from the server
+ * (Supabase, or the local SQLite API in guest mode). Null when signed out or on error.
  */
-async function fetchServerSpaces(): Promise<{ owner: string; spaces: Space[] } | null> {
+async function fetchServerSpaces(): Promise<Fetched | null> {
   if (GUEST) {
     try {
       const res = await fetch("/api/guest-spaces", { cache: "no-store" });
       if (!res.ok) return null;
-      const { spaces } = (await res.json()) as { spaces: Space[] };
-      return { owner: GUEST_OWNER, spaces: spaces ?? [] };
+      const { spaces } = (await res.json()) as { spaces: (Space & { version: number })[] };
+      const versions = new Map<string, number>();
+      const clean = (spaces ?? []).map(({ version, ...sp }) => {
+        versions.set(sp.id, Number(version ?? 1));
+        return sp as Space;
+      });
+      return { owner: GUEST_OWNER, spaces: clean, versions };
     } catch {
       return null;
     }
@@ -61,28 +104,55 @@ async function fetchServerSpaces(): Promise<{ owner: string; spaces: Space[] } |
 
   const { data, error } = await supabase
     .from("spaces")
-    .select("id, name, data, is_public, created_at")
+    .select("id, name, data, is_public, created_at, version")
     .eq("user_id", session.user.id)
     .order("created_at", { ascending: true });
 
   if (error) {
     console.error("[SpaceSync] DB load failed:", error.message);
+    reportMissingMigration(error.message);
     return null;
   }
 
-  const spaces: Space[] = (data ?? []).map((row) => ({
-    id:           row.id,
-    name:         row.name,
-    nodes:        row.data?.nodes        ?? [],
-    edges:        row.data?.edges        ?? [],
-    nodeCounters: row.data?.nodeCounters ?? {},
-    viewport:     row.data?.viewport,
-    createdAt:    row.data?.createdAt    ?? Date.parse(row.created_at),
-    updatedAt:    row.data?.updatedAt    ?? row.data?.createdAt ?? Date.parse(row.created_at),
-    isPublic:     row.is_public          ?? false,
-  }));
-  return { owner: session.user.id, spaces };
+  const versions = new Map<string, number>();
+  const spaces = (data ?? []).map((row) => {
+    versions.set(row.id, Number(row.version ?? 1));
+    return rowToSpace(row as SpaceRow);
+  });
+  return { owner: session.user.id, spaces, versions };
 }
+
+/** Cheap check: just ids + versions (Supabase only; guest mode reads locally anyway). */
+async function fetchServerVersions(owner: string): Promise<Map<string, number> | null> {
+  if (GUEST) return null;
+  const supabase = createClient();
+  const { data, error } = await supabase.from("spaces").select("id, version").eq("user_id", owner);
+  if (error) return null;
+  return new Map((data ?? []).map((r) => [r.id as string, Number(r.version ?? 1)]));
+}
+
+type SaveOutcome =
+  | { status: "saved"; version: number }
+  | { status: "conflict"; version: number; space: Space }
+  | { status: "missing" };
+
+/* ── Conflicts shown to the user ─────────────────────────────────────────────── */
+
+export type SyncConflict =
+  | { kind: "merge";   spaceId: string; name: string; conflicts: MergeConflict[]; theirs: Space; version: number }
+  | { kind: "deleted"; spaceId: string; name: string };
+
+export type ConflictChoice = "mine" | "theirs" | "copy";
+
+/** `theirs`, but with this tab's in-progress task nodes kept (their state lives in node data). */
+function keepBusyNodes(theirs: Space, mine: Space | undefined): Space {
+  const busy = (mine?.nodes ?? []).filter((n) => isNodeBusy(n));
+  if (busy.length === 0) return theirs;
+  const busyIds = new Set(busy.map((n) => n.id));
+  return { ...theirs, nodes: [...theirs.nodes.filter((n) => !busyIds.has(n.id)), ...busy] };
+}
+
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
 export type SyncStatus = "idle" | "syncing" | "synced" | "error";
 
@@ -94,6 +164,7 @@ export function useSpaceSync() {
 
   const [status,       setStatus]       = useState<SyncStatus>("idle");
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
+  const [conflicts,    setConflicts]    = useState<SyncConflict[]>([]);
   // Block all Supabase writes until localStorage has fully rehydrated.
   // In Zustand v5, persist rehydration is async — if we save before it
   // completes, we'd write the default empty state and delete all real spaces.
@@ -123,24 +194,119 @@ export function useSpaceSync() {
     return unsub;
   }, [hydrated]);
 
-  // ── Per-workflow change tracking ─────────────────────────────────────────────
-  // Each save sends only the workflows that changed since they were last saved,
-  // plus the ids the user explicitly deleted. Workflows this tab didn't touch are
-  // never written, so another tab, device or the MCP endpoint can edit them safely.
-  //
-  // `savedRef` holds, per workflow id, the serialized payload the server is known
-  // to have. `savedObjRef` remembers which store object that payload was computed
-  // from: the store updates immutably, so an unchanged object skips serializing.
-  const savedRef      = useRef<Map<string, string>>(new Map());
+  // ── What the server holds, per workflow ──────────────────────────────────────
+  // `baseRef`: for each workflow the server has, the copy and version this tab
+  // last loaded or saved. Saves send that version; the server refuses the save if
+  // anyone else saved since (see supabase-space-versions.sql / lib/guest/spaces.ts),
+  // and the copy is the common ancestor for merging.
+  // `savedObjRef`: the store object last found equal to the base, so unchanged
+  // workflows skip serializing (the store updates immutably).
+  const baseRef       = useRef<Map<string, { json: string; space: Space; version: number }>>(new Map());
   const savedObjRef   = useRef<Map<string, Space>>(new Map());
-  // Whose workflows the baseline above describes. Saving is blocked until the
-  // first load succeeds, so a stale local copy can't overwrite newer server data.
+  // Workflows waiting for the user to resolve a conflict: not saved meanwhile.
+  const pausedRef     = useRef<Set<string>>(new Set());
+  // Whose workflows the baseline describes. Saving is blocked until the first
+  // load succeeds, so a stale local copy can't overwrite newer server data.
   const loadedForRef  = useRef<string | null>(null);
 
-  const seedBaseline = (owner: string, serverSpaces: Space[]) => {
-    savedRef.current    = new Map(serverSpaces.map((sp) => [sp.id, serializeSpace(sp)]));
+  const setBase = (space: Space, version: number) => {
+    baseRef.current.set(space.id, { json: serializeSpace(space), space, version });
+    savedObjRef.current.delete(space.id);
+  };
+  const dropBase = (id: string) => {
+    baseRef.current.delete(id);
+    savedObjRef.current.delete(id);
+  };
+
+  const seedBaseline = (fetched: Fetched) => {
+    baseRef.current = new Map();
     savedObjRef.current = new Map();
-    loadedForRef.current = owner;
+    for (const sp of fetched.spaces) setBase(sp, fetched.versions.get(sp.id) ?? 1);
+    loadedForRef.current = fetched.owner;
+  };
+
+  const markSynced = () => {
+    const now = new Date();
+    lastSyncedRef.current = now.getTime();
+    setLastSyncedAt(now);
+    setStatus("synced");
+  };
+
+  /** Ask for a save soon (after applying a merge that still needs to be written). */
+  const scheduleSave = () => {
+    dirtyRef.current = true;
+    immediateRef.current = true;
+  };
+
+  /** True if this tab has edits to the workflow that aren't on the server yet. */
+  const isLocallyChanged = (sp: Space) => {
+    const base = baseRef.current.get(sp.id);
+    if (!base) return true;
+    if (savedObjRef.current.get(sp.id) === sp) return false;
+    const changed = serializeSpace(sp) !== base.json;
+    if (!changed) savedObjRef.current.set(sp.id, sp);
+    return changed;
+  };
+
+  const addConflict = (c: SyncConflict) => {
+    pausedRef.current.add(c.spaceId);
+    setConflicts((list) => [...list.filter((x) => x.spaceId !== c.spaceId), c]);
+  };
+
+  /**
+   * The server has a newer version of a workflow (seen on save, focus or poll).
+   * Apply it, merge it with local edits, or raise a conflict.
+   */
+  const handleRemoteVersion = (theirs: Space, version: number) => {
+    const store = useWorkflowStore.getState();
+    if (store.deletedSpaceIds.includes(theirs.id)) return; // deleted here; the delete wins
+    const mine = store.spaces.find((sp) => sp.id === theirs.id);
+
+    if (!mine) {
+      // New elsewhere: just show it.
+      store.applyRemoteSpaces({ upserts: [theirs], removedIds: [] });
+      setBase(theirs, version);
+      savedObjRef.current.set(theirs.id, theirs);
+      return;
+    }
+
+    const changedHere = isLocallyChanged(mine);
+    if (!changedHere && !hasBusyNodes(mine)) {
+      store.applyRemoteSpaces({ upserts: [theirs], removedIds: [] });
+      setBase(theirs, version);
+      savedObjRef.current.set(theirs.id, theirs);
+      return;
+    }
+
+    // Local edits and/or running tasks: three-way merge against the last common copy.
+    const base = baseRef.current.get(theirs.id)?.space ?? { ...theirs, nodes: [], edges: [] };
+    const { merged, conflicts: found } = mergeSpaces(base, mine, theirs);
+    if (found.length > 0) {
+      addConflict({ kind: "merge", spaceId: theirs.id, name: mine.name, conflicts: found, theirs, version });
+      return;
+    }
+    // Skip re-applying when nothing visible changes (avoids resetting undo history).
+    const visible = (sp: Space) => JSON.stringify({ name: sp.name, nodes: sp.nodes, edges: sp.edges });
+    if (visible(merged) !== visible(mine)) store.applyRemoteSpaces({ upserts: [merged], removedIds: [] });
+    setBase(theirs, version);           // the server has `theirs`; `merged` is saved next
+    if (serializeSpace(merged) !== serializeSpace(theirs)) scheduleSave();
+    else savedObjRef.current.set(merged.id, merged);
+    if (changedHere) {
+      store.addToast(`Merged changes made elsewhere into “${merged.name}”.`, "info");
+    }
+  };
+
+  /** The workflow was deleted on the server (elsewhere). */
+  const handleRemoteDeletion = (id: string) => {
+    const store = useWorkflowStore.getState();
+    const mine = store.spaces.find((sp) => sp.id === id);
+    if (!mine) { dropBase(id); return; }
+    if (isLocallyChanged(mine) || hasBusyNodes(mine)) {
+      addConflict({ kind: "deleted", spaceId: id, name: mine.name });
+      return;
+    }
+    store.applyRemoteSpaces({ upserts: [], removedIds: [id] });
+    dropBase(id);
   };
 
   // ── Load from the server; returns false if it couldn't be loaded ────────────
@@ -148,11 +314,10 @@ export function useSpaceSync() {
     const fetched = await fetchServerSpaces();
     if (!fetched) return false;
     if (fetched.spaces.length) loadSpacesFromDB(fetched.spaces);
-    seedBaseline(fetched.owner, fetched.spaces);
-    const now = new Date();
-    lastSyncedRef.current = now.getTime();
-    setLastSyncedAt(now);
-    setStatus("synced");
+    seedBaseline(fetched);
+    pausedRef.current = new Set();
+    setConflicts([]);
+    markSynced();
     return true;
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -166,47 +331,97 @@ export function useSpaceSync() {
   // ── What changed since the last save ─────────────────────────────────────────
   const collectChanges = () => {
     const { spaces: current, deletedSpaceIds } = useWorkflowStore.getState();
-    const upserts: { space: Space; json: string }[] = [];
+    const upserts: { space: Space; baseVersion: number }[] = [];
     for (const sp of current) {
-      const known = savedRef.current.get(sp.id);
+      if (pausedRef.current.has(sp.id)) continue;
+      const base = baseRef.current.get(sp.id);
       // Empty workflows that were never saved are local placeholders: skip them.
       // Once saved, a workflow stays saved even if all its nodes are removed.
-      if (known === undefined && sp.nodes.length === 0) continue;
-      if (savedObjRef.current.get(sp.id) === sp) continue;
-      const json = serializeSpace(sp);
-      if (json === known) { savedObjRef.current.set(sp.id, sp); continue; }
-      upserts.push({ space: sp, json });
+      if (!base && sp.nodes.length === 0) continue;
+      if (!isLocallyChanged(sp)) continue;
+      upserts.push({ space: sp, baseVersion: base?.version ?? 0 });
     }
     return { upserts, deletes: [...deletedSpaceIds] };
   };
 
-  const markSaved = (upserts: { space: Space; json: string }[], deletes: string[]) => {
-    for (const { space, json } of upserts) {
-      savedRef.current.set(space.id, json);
-      savedObjRef.current.set(space.id, space);
+  /** Send saves + deletes; returns per-workflow outcomes. Throws on transport errors. */
+  const send = async (
+    owner: string,
+    upserts: { space: Space; baseVersion: number }[],
+    deletes: string[],
+    keepalive: boolean,
+  ): Promise<Map<string, SaveOutcome>> => {
+    const outcomes = new Map<string, SaveOutcome>();
+    if (GUEST) {
+      const res = await fetch("/api/guest-spaces", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        keepalive,
+        body: JSON.stringify({
+          saves: upserts.map(({ space, baseVersion }) => ({
+            space: { ...space, nodes: stripNodes(space.nodes) },
+            baseVersion,
+          })),
+          deletedIds: deletes,
+        }),
+      });
+      if (!res.ok) throw new Error(String(res.status));
+      const { results } = (await res.json()) as {
+        results: ({ id: string; status: "saved"; version: number }
+          | { id: string; status: "conflict"; version: number; space: Space }
+          | { id: string; status: "missing" })[];
+      };
+      for (const r of results) {
+        if (r.status === "conflict") {
+          const sp = { ...(r.space as Space & { version?: number }) };
+          delete sp.version;
+          outcomes.set(r.id, { status: "conflict", version: r.version, space: sp });
+        } else outcomes.set(r.id, r);
+      }
+      return outcomes;
     }
-    for (const id of deletes) {
-      savedRef.current.delete(id);
-      savedObjRef.current.delete(id);
+
+    const supabase = createClient();
+    for (const { space, baseVersion } of upserts) {
+      const payload = spacePayload(space);
+      const { data, error } = await supabase.rpc("save_space", {
+        p_id:           space.id,
+        p_base_version: baseVersion,
+        p_name:         payload.name,
+        p_data:         payload.data,
+        p_is_public:    payload.is_public,
+      });
+      if (error) { reportMissingMigration(error.message); throw error; }
+      const r = data as { status: string; version?: number; name?: string; data?: SpaceRow["data"]; is_public?: boolean };
+      if (r.status === "saved") outcomes.set(space.id, { status: "saved", version: Number(r.version) });
+      else if (r.status === "conflict") {
+        outcomes.set(space.id, {
+          status: "conflict",
+          version: Number(r.version),
+          space: rowToSpace({ id: space.id, name: r.name ?? space.name, data: r.data ?? null, is_public: r.is_public }),
+        });
+      } else outcomes.set(space.id, { status: "missing" });
     }
-    if (deletes.length) useWorkflowStore.getState().ackDeletedSpaces(deletes);
+    if (deletes.length > 0) {
+      const { error } = await supabase.from("spaces").delete().eq("user_id", owner).in("id", deletes);
+      if (error) throw error;
+    }
+    return outcomes;
   };
 
   // ── Core save (no rate-limit checks) ────────────────────────────────────────
   // `keepalive` lets the request outlive the page during an unload/pagehide
-  // flush (capped at ~64KB of body by the browser — usually fine now that only
-  // changed workflows are sent; a normal fetch is used for the debounced path).
+  // flush (guest mode; capped at ~64KB of body by the browser — usually fine
+  // since only changed workflows are sent).
   const save = useCallback(async ({ keepalive = false }: { keepalive?: boolean } = {}) => {
     dirtyRef.current = false;
     immediateRef.current = false;
 
     let owner: string;
-    let supabase: ReturnType<typeof createClient> | null = null;
     if (GUEST) {
       owner = GUEST_OWNER;
     } else {
-      supabase = createClient();
-      const { data: { session } } = await supabase.auth.getSession();
+      const { data: { session } } = await createClient().auth.getSession();
       if (!session) return;
       owner = session.user.id;
     }
@@ -226,49 +441,34 @@ export function useSpaceSync() {
 
     setStatus("syncing");
     try {
-      if (GUEST) {
-        const res = await fetch("/api/guest-spaces", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          keepalive,
-          body: JSON.stringify({
-            spaces: upserts.map(({ space }) => ({ ...space, nodes: stripNodes(space.nodes) })),
-            deletedIds: deletes,
-          }),
-        });
-        if (!res.ok) throw new Error(String(res.status));
-      } else {
-        if (upserts.length > 0) {
-          const rows = upserts.map(({ space }) => ({ id: space.id, user_id: owner, ...spacePayload(space) }));
-          const { error } = await supabase!.from("spaces").upsert(rows, { onConflict: "id" });
-          if (error) throw error;
-        }
-        if (deletes.length > 0) {
-          const { error } = await supabase!
-            .from("spaces")
-            .delete()
-            .eq("user_id", owner)
-            .in("id", deletes);
-          if (error) throw error;
+      const outcomes = await send(owner, upserts, deletes, keepalive);
+      for (const { space } of upserts) {
+        const o = outcomes.get(space.id);
+        if (!o) continue;
+        if (o.status === "saved") {
+          setBase(space, o.version);
+          savedObjRef.current.set(space.id, space);
+        } else if (o.status === "conflict") {
+          handleRemoteVersion(o.space, o.version);
+        } else {
+          handleRemoteDeletion(space.id);
         }
       }
-
-      markSaved(upserts, deletes);
-      const now = new Date();
-      lastSyncedRef.current = now.getTime();
-      setLastSyncedAt(now);
-      setStatus("synced");
+      for (const id of deletes) dropBase(id);
+      if (deletes.length) useWorkflowStore.getState().ackDeletedSpaces(deletes);
+      markSynced();
     } catch {
       dirtyRef.current = true;
       setStatus("error");
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load]);
 
   // ── Pull changes made elsewhere (other tabs, devices, MCP) ───────────────────
-  // Runs when the tab regains focus. Pending local edits are saved first, then
-  // the server's workflows are compared with what this tab last saved/loaded:
-  // anything that changed, appeared or disappeared on the server is applied —
-  // except workflows with unsaved local edits, which are never overwritten.
+  // On focus and every POLL_INTERVAL_MS while visible. Pending local edits are
+  // saved first; then anything that changed, appeared or disappeared on the
+  // server is applied, merged with local edits, or raised as a conflict. Nodes
+  // with a task running in this tab always keep their local version.
   const refreshingRef  = useRef(false);
   const lastRefreshRef = useRef(0);
 
@@ -281,61 +481,105 @@ export function useSpaceSync() {
       if (dirtyRef.current) {
         if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
         await save();
-        if (dirtyRef.current) return; // save failed: don't pull over unsaved work
+        if (dirtyRef.current && loadedForRef.current === null) return; // never loaded: nothing to compare
+      }
+
+      const owner = loadedForRef.current;
+      if (owner) {
+        // Cheap version check first; only download workflows if something changed.
+        const versions = await fetchServerVersions(owner);
+        if (versions) {
+          const known = baseRef.current;
+          const unchanged =
+            versions.size === known.size &&
+            [...versions].every(([id, v]) => known.get(id)?.version === v);
+          if (unchanged) return;
+        }
       }
 
       const fetched = await fetchServerSpaces();
       if (!fetched) return;
       if (loadedForRef.current !== fetched.owner) {
-        // Never loaded, or a different user is signed in now: do a full load.
-        await load();
+        await load(); // never loaded, or a different user is signed in now
         return;
       }
 
-      const localDirty = new Set(collectChanges().upserts.map((u) => u.space.id));
-      const pendingDel = new Set(useWorkflowStore.getState().deletedSpaceIds);
-      const serverIds  = new Set(fetched.spaces.map((sp) => sp.id));
-
-      const upserts: { space: Space; json: string }[] = [];
+      const serverIds = new Set(fetched.spaces.map((sp) => sp.id));
       for (const sp of fetched.spaces) {
-        if (localDirty.has(sp.id) || pendingDel.has(sp.id)) continue;
-        const json = serializeSpace(sp);
-        if (json !== savedRef.current.get(sp.id)) upserts.push({ space: sp, json });
+        if (pausedRef.current.has(sp.id)) continue;
+        const version = fetched.versions.get(sp.id) ?? 1;
+        if (baseRef.current.get(sp.id)?.version === version) continue;
+        handleRemoteVersion(sp, version);
       }
-      const removedIds = [...savedRef.current.keys()].filter(
-        (id) => !serverIds.has(id) && !localDirty.has(id),
-      );
-      if (upserts.length === 0 && removedIds.length === 0) return;
-
-      useWorkflowStore.getState().applyRemoteSpaces({
-        upserts: upserts.map((u) => u.space),
-        removedIds,
-      });
-      // What the server holds is now what this tab holds for these workflows.
-      for (const { space, json } of upserts) {
-        savedRef.current.set(space.id, json);
-        savedObjRef.current.set(space.id, space);
+      for (const id of [...baseRef.current.keys()]) {
+        if (!serverIds.has(id) && !pausedRef.current.has(id)) handleRemoteDeletion(id);
       }
-      for (const id of removedIds) {
-        savedRef.current.delete(id);
-        savedObjRef.current.delete(id);
-      }
+      if (dirtyRef.current && !timerRef.current) timerRef.current = setTimeout(save, IMMEDIATE_MS);
     } finally {
       refreshingRef.current = false;
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load, save]);
 
   useEffect(() => {
     if (!hydrated) return;
     const onFocus = () => { void refresh(); };
     const onVisible = () => { if (document.visibilityState === "visible") void refresh(); };
+    const poll = setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, POLL_INTERVAL_MS);
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      clearInterval(poll);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [hydrated, refresh]);
+
+  // ── Conflict resolution (called from the conflict dialog) ────────────────────
+  const resolveConflict = useCallback((spaceId: string, choice: ConflictChoice) => {
+    const c = conflicts.find((x) => x.spaceId === spaceId);
+    if (!c) return;
+    const store = useWorkflowStore.getState();
+    const mine = store.spaces.find((sp) => sp.id === spaceId);
+
+    if (c.kind === "deleted") {
+      if (choice === "theirs") {
+        // Accept the deletion.
+        store.applyRemoteSpaces({ upserts: [], removedIds: [spaceId] });
+      }
+      // "mine": keep it; with no base it is saved again as a new workflow.
+      dropBase(spaceId);
+    } else {
+      if (choice === "mine") {
+        // Overwrite: base becomes their version, so the next save replaces it with mine.
+        setBase(c.theirs, c.version);
+      } else {
+        if (choice === "copy" && mine) {
+          const copy: Space = {
+            ...mine,
+            id: uid(),
+            name: `${mine.name} (my copy)`,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            isPublic: false,
+          };
+          store.applyRemoteSpaces({ upserts: [copy], removedIds: [] });
+        }
+        // Take theirs, but keep nodes with a task running here.
+        const next = keepBusyNodes(c.theirs, mine);
+        store.applyRemoteSpaces({ upserts: [next], removedIds: [] });
+        setBase(c.theirs, c.version);
+      }
+    }
+
+    pausedRef.current.delete(spaceId);
+    setConflicts((list) => list.filter((x) => x.spaceId !== spaceId));
+    dirtyRef.current = true;
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(save, IMMEDIATE_MS);
+  }, [conflicts, save]);
 
   // ── Immediate sync (bypasses debounce + rate-limit) ──────────────────────────
   const syncNow = useCallback(() => {
@@ -394,7 +638,7 @@ export function useSpaceSync() {
     };
   }, [hydrated, save]);
 
-  return { status, lastSyncedAt, syncNow };
+  return { status, lastSyncedAt, syncNow, conflicts, resolveConflict };
 }
 
 // ── Time-ago helper ───────────────────────────────────────────────────────────

@@ -73,6 +73,11 @@ function createSchema(d: DatabaseSync): void {
       id TEXT PRIMARY KEY, name TEXT, data TEXT, updated_at INTEGER
     );
   `);
+  // Workflow versions for conflict-safe saves (added later; existing rows start at 1).
+  const spaceCols = d.prepare("PRAGMA table_info(spaces)").all() as { name: string }[];
+  if (!spaceCols.some((c) => c.name === "version")) {
+    d.exec("ALTER TABLE spaces ADD COLUMN version INTEGER NOT NULL DEFAULT 1");
+  }
 }
 
 // ── one-time JSON import ────────────────────────────────────────────────────
