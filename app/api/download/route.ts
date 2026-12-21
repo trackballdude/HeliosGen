@@ -6,6 +6,7 @@
  * Only allowed origins are proxied.
  */
 import { NextRequest, NextResponse } from "next/server";
+import { isUnderBase } from "@/lib/net/urlBase";
 import { GUEST_MODE } from "@/lib/guestMode";
 
 const ALLOWED_ORIGINS = [
@@ -18,7 +19,7 @@ const ALLOWED_ORIGINS = [
 
 function isAllowed(url: string): boolean {
   if (GUEST_MODE && url.startsWith("/generated/")) return true; // local disk, served same-origin
-  return ALLOWED_ORIGINS.some((origin) => url.startsWith(origin));
+  return ALLOWED_ORIGINS.some((origin) => isUnderBase(url, origin));
 }
 
 export const runtime = "edge";
