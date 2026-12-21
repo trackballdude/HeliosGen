@@ -66,3 +66,7 @@ next-env.d.ts
 # Signing / notarization secrets
 /scripts/desktop/sign.env
 /src-tauri/.node-cache/
+
+# Claude Desktop extension (mcp-extension/): dependencies and the built bundle
+/mcp-extension/node_modules
+/public/downloads/heliosgen.mcpb

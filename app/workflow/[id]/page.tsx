@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import { useWorkflowStore } from "@/lib/store";
 import { useSpaceSync } from "@/lib/useSpaceSync";
 import { QuickAssist } from "@/components/QuickAssist";
+import WorkflowConflictDialog from "@/components/WorkflowConflictDialog";
 
 const WorkflowCanvas = dynamic(() => import("@/components/WorkflowCanvas"), {
   ssr: false,
@@ -19,7 +20,7 @@ export default function WorkflowPage({
   const router = useRouter();
   const switchSpace = useWorkflowStore((s) => s.switchSpace);
 
-  useSpaceSync();
+  const { conflicts, resolveConflict } = useSpaceSync();
 
   // Guard: if this ID doesn't exist in the store, redirect home.
   // Also ensures the correct space is active on direct URL access.
@@ -36,6 +37,7 @@ export default function WorkflowPage({
     <div className="flex-1 flex overflow-hidden min-h-0">
       <WorkflowCanvas />
       <QuickAssist />
+      <WorkflowConflictDialog conflicts={conflicts} onResolve={resolveConflict} />
     </div>
   );
 }

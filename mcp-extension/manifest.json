@@ -1,0 +1,44 @@
+{
+  "manifest_version": "0.2",
+  "name": "heliosgen",
+  "display_name": "HeliosGen",
+  "version": "0.1.0",
+  "description": "Generate images and videos with HeliosGen from Claude Desktop.",
+  "long_description": "Connects Claude Desktop on this computer to your HeliosGen account. Claude can list the available models, start image and video generations, and check on running jobs. Everything runs under your own HeliosGen account and credits.",
+  "author": {
+    "name": "HeliosGen"
+  },
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.js"],
+      "env": {
+        "HELIOSGEN_URL": "${user_config.heliosgen_url}",
+        "HELIOSGEN_API_KEY": "${user_config.api_key}"
+      }
+    }
+  },
+  "user_config": {
+    "heliosgen_url": {
+      "type": "string",
+      "title": "HeliosGen URL",
+      "description": "The address of your HeliosGen server, e.g. https://heliosgen.example.com",
+      "required": true
+    },
+    "api_key": {
+      "type": "string",
+      "title": "API key",
+      "description": "Your HeliosGen key for this computer. Create one in HeliosGen under Settings → MCP.",
+      "sensitive": true,
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "win32", "linux"],
+    "runtimes": {
+      "node": ">=18.0.0"
+    }
+  }
+}

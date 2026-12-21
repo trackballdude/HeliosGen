@@ -96,7 +96,7 @@ export function saveAzureTextModelName(name: string) {
 
 const IS_DEBUG = process.env.NEXT_PUBLIC_DEBUG === "true";
 
-type NavId = "api-keys" | "image-models" | "video-models" | "text-models" | "debug";
+type NavId = "api-keys" | "mcp" | "image-models" | "video-models" | "text-models" | "debug";
 
 const NAV_BASE: { id: NavId; label: string; icon: React.ReactNode }[] = [
   {
@@ -108,6 +108,18 @@ const NAV_BASE: { id: NavId; label: string; icon: React.ReactNode }[] = [
         <path d="m11.31 11.31 5.19-5.19" />
         <path d="m17 5 1.5 1.5" />
         <path d="m14 8 1.5 1.5" />
+      </svg>
+    ),
+  },
+  {
+    id: "mcp",
+    label: "MCP",
+    icon: (
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M12 22v-5" />
+        <path d="M9 8V2" />
+        <path d="M15 8V2" />
+        <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
       </svg>
     ),
   },
@@ -1280,6 +1292,147 @@ function TextModelsPanel({
 
 /* ─── Debug panel ───────────────────────────────────────────────────────────── */
 
+/* ─── MCP panel ──────────────────────────────────────────────────────────────── */
+
+const MCP_EXTENSION_URL  = "/downloads/heliosgen.mcpb";
+const MCP_EXTENSION_FILE = "heliosgen.mcpb";
+
+function McpPanel() {
+  // Only offer the download once the packaged extension actually exists on the server.
+  const [available, setAvailable] = useState<"checking" | "yes" | "no">("checking");
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(MCP_EXTENSION_URL, { method: "HEAD", cache: "no-store" })
+      .then((r) => { if (!cancelled) setAvailable(r.ok ? "yes" : "no"); })
+      .catch(() => { if (!cancelled) setAvailable("no"); });
+    return () => { cancelled = true; };
+  }, []);
+
+  const steps = [
+    { title: "Download the extension", body: "Save the HeliosGen extension file to this computer." },
+    { title: "Open it with Claude Desktop", body: "Double-click the file, then choose Install in the dialog Claude Desktop shows." },
+    { title: "Connect your account", body: "In the extension's settings, enter your HeliosGen URL and the API key for this computer." },
+  ];
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "28px" }}>
+      {/* Header */}
+      <div>
+        <h2 style={{ fontSize: "17px", fontWeight: 600, color: "rgba(255,255,255,0.9)", margin: 0, lineHeight: 1.2 }}>
+          MCP
+        </h2>
+        <p style={{ fontSize: "12px", color: "rgba(255,255,255,0.28)", marginTop: "6px", lineHeight: 1.5 }}>
+          Generate images and videos with HeliosGen straight from Claude Desktop. The extension is installed
+          per computer, and each computer gets its own key that you can revoke.
+        </p>
+      </div>
+
+      {/* Download card */}
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: "14px",
+          padding: "16px",
+          background: "rgba(255,255,255,0.02)",
+          border: "1px solid rgba(255,255,255,0.08)",
+          borderRadius: "12px",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+          <span
+            style={{
+              width: "28px", height: "28px", borderRadius: "7px",
+              background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.1)",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              color: "rgba(255,255,255,0.7)",
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 22v-5" />
+              <path d="M9 8V2" />
+              <path d="M15 8V2" />
+              <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+            </svg>
+          </span>
+          <div>
+            <div style={{ fontSize: "13px", fontWeight: 600, color: "rgba(255,255,255,0.85)" }}>Claude Desktop extension</div>
+            <div style={{ fontSize: "10px", color: "rgba(255,255,255,0.28)", marginTop: "1px" }}>
+              {MCP_EXTENSION_FILE}{" · "}macOS, Windows &amp; Linux
+            </div>
+          </div>
+
+          <div style={{ marginLeft: "auto" }}>
+            {available === "checking" ? (
+              <div style={{
+                width: "96px", height: "31px", borderRadius: "7px",
+                background: "rgba(255,255,255,0.05)",
+                animation: "skeleton-pulse 1.4s ease-in-out infinite",
+              }} />
+            ) : available === "yes" ? (
+              <a
+                id="settings-mcp-download"
+                href={MCP_EXTENSION_URL}
+                download={MCP_EXTENSION_FILE}
+                style={{
+                  display: "inline-flex", alignItems: "center", gap: "6px",
+                  padding: "7px 14px", borderRadius: "7px",
+                  background: "rgba(255,255,255,0.1)", color: "rgba(255,255,255,0.85)",
+                  fontSize: "12px", fontWeight: 500, whiteSpace: "nowrap", textDecoration: "none",
+                  transition: "background 140ms ease",
+                }}
+                onMouseEnter={(e) => { (e.currentTarget as HTMLAnchorElement).style.background = "rgba(255,255,255,0.16)"; }}
+                onMouseLeave={(e) => { (e.currentTarget as HTMLAnchorElement).style.background = "rgba(255,255,255,0.1)"; }}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <path d="m7 10 5 5 5-5" />
+                  <path d="M12 15V3" />
+                </svg>
+                Download
+              </a>
+            ) : (
+              <span
+                style={{
+                  fontSize: "10px", fontWeight: 600,
+                  color: "rgba(255,255,255,0.35)", background: "rgba(255,255,255,0.04)",
+                  border: "1px solid rgba(255,255,255,0.1)", borderRadius: "5px",
+                  padding: "2px 7px", letterSpacing: "0.04em",
+                }}
+              >
+                COMING SOON
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Setup steps */}
+        <ol style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: "10px" }}>
+          {steps.map((step, i) => (
+            <li key={step.title} style={{ display: "flex", gap: "10px", alignItems: "flex-start" }}>
+              <span
+                style={{
+                  flexShrink: 0, width: "18px", height: "18px", borderRadius: "50%",
+                  background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.1)",
+                  fontSize: "10px", fontWeight: 600, color: "rgba(255,255,255,0.55)",
+                  display: "flex", alignItems: "center", justifyContent: "center",
+                }}
+              >
+                {i + 1}
+              </span>
+              <div>
+                <div style={{ fontSize: "12px", fontWeight: 500, color: "rgba(255,255,255,0.75)" }}>{step.title}</div>
+                <div style={{ fontSize: "11px", color: "rgba(255,255,255,0.3)", marginTop: "2px", lineHeight: 1.5 }}>{step.body}</div>
+              </div>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </div>
+  );
+}
+
 function DebugPanel() {
   const debugMode     = useWorkflowStore((s) => s.debugMode);
   const toggleDebug   = useWorkflowStore((s) => s.toggleDebug);
@@ -1665,6 +1818,7 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
                 onCodexLoginSuccess={refreshCodexStatus}
               />
             )}
+            {activeNav === "mcp" && <McpPanel />}
             {activeNav === "image-models" && (
               <ImageModelsPanel
                 providers={modelProviders}
