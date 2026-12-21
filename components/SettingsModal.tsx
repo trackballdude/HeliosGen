@@ -1313,6 +1313,7 @@ function McpPanel() {
     { title: "Download the extension", body: "Save the HeliosGen extension file to this computer." },
     { title: "Install it in Claude Desktop", body: "In Claude Desktop, open Settings → Extensions and drag the file onto that page (or use Advanced settings → Install Extension…), then choose Install. Double-clicking the file also works where your system links .mcpb files to Claude." },
     { title: "Connect your account", body: "In the extension's settings, enter this HeliosGen's URL and a key created below for this computer." },
+    { title: "Using your files", body: "With an editing key, Claude can upload images and videos from Desktop, Downloads and Movies/Videos (and any extra folders you add in the extension's settings). If you attach a file in the chat, keep it in one of those folders, or tell Claude where it is." },
   ];
 
   return (
@@ -1323,8 +1324,8 @@ function McpPanel() {
           MCP
         </h2>
         <p style={{ fontSize: "12px", color: "rgba(255,255,255,0.28)", marginTop: "6px", lineHeight: 1.5 }}>
-          Generate images and videos with HeliosGen straight from Claude Desktop. The extension is installed
-          per computer, and each computer gets its own key that you can revoke.
+          Let Claude Desktop read and edit your HeliosGen workflows, and put your images and videos into them.
+          The extension is installed per computer, and each computer gets its own key that you can revoke.
         </p>
       </div>
 
