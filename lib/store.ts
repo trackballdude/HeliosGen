@@ -12,6 +12,7 @@ if (typeof window !== "undefined" && process.env.NEXT_PUBLIC_GUEST_MODE !== "tru
     localStorage.removeItem("ai-workflow");
   }
 }
+import { getNodeLabel } from "./workflowSchema";
 import { edgeStyle } from "./edgeStyles";
 import { VIDEO_MODELS } from "./modelConfig";
 import { requestWorkflowSync } from "./workflowSyncBus";
@@ -85,17 +86,8 @@ function filterKeys<T extends object>(obj: T, keys: (keyof T)[]): Partial<T> | n
   return found ? result : null;
 }
 
-/** Human-readable label for each node type, including the counter */
-export function getNodeLabel(type: string, n: number): string {
-  if (type === "assistantNode") return "ASSISTANT";
-  const map: Record<string, string> = {
-    promptNode:          `Text #${n}`,
-    imageInputNode:      `Image #${n}`,
-    generateNode:        `Image Generator #${n}`,
-    videoGeneratorNode:  `Video Generator #${n}`,
-  };
-  return map[type] ?? `Node #${n}`;
-}
+// Moved to lib/workflowSchema (shared with the server); re-exported here for existing imports.
+export { getNodeLabel };
 
 // ── Space ─────────────────────────────────────────────────────────────────────
 

@@ -1311,7 +1311,7 @@ function McpPanel() {
 
   const steps = [
     { title: "Download the extension", body: "Save the HeliosGen extension file to this computer." },
-    { title: "Open it with Claude Desktop", body: "Double-click the file, then choose Install in the dialog Claude Desktop shows." },
+    { title: "Install it in Claude Desktop", body: "In Claude Desktop, open Settings → Extensions and drag the file onto that page (or use Advanced settings → Install Extension…), then choose Install. Double-clicking the file also works where your system links .mcpb files to Claude." },
     { title: "Connect your account", body: "In the extension's settings, enter this HeliosGen's URL and a key created below for this computer." },
   ];
 
@@ -1481,9 +1481,11 @@ async function mcpKeysFetch(method: "GET" | "POST" | "DELETE", query = "", body?
 function McpKeysCard() {
   const guest = process.env.NEXT_PUBLIC_GUEST_MODE === "true";
   const [keys, setKeys]           = useState<McpKeyInfo[] | null>(null);
+  const [loadedAt, setLoadedAt]   = useState(0); // when the list was fetched, for "expired"
   const [error, setError]         = useState<string | null>(null);
   const [name, setName]           = useState(defaultKeyName);
   const [creating, setCreating]   = useState(false);
+  const [allowEdit, setAllowEdit] = useState(false);
   const [newKey, setNewKey]       = useState<string | null>(null);
   const [copied, setCopied]       = useState<"key" | "url" | null>(null);
   const [revoking, setRevoking]   = useState<string | null>(null);
@@ -1493,6 +1495,7 @@ function McpKeysCard() {
     try {
       const json = await mcpKeysFetch("GET");
       setKeys((json.keys as McpKeyInfo[]) ?? []);
+      setLoadedAt(Date.now());
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -1512,7 +1515,7 @@ function McpKeysCard() {
     setCreating(true);
     setError(null);
     try {
-      const json = await mcpKeysFetch("POST", "", { name: name.trim(), scopes: ["read"] });
+      const json = await mcpKeysFetch("POST", "", { name: name.trim(), scopes: allowEdit ? ["read", "edit"] : ["read"] });
       setNewKey(json.key as string);
       setCopied(null);
       await load();
@@ -1565,8 +1568,9 @@ function McpKeysCard() {
       <div>
         <div style={{ fontSize: "13px", fontWeight: 600, color: "rgba(255,255,255,0.85)" }}>Keys</div>
         <div style={{ fontSize: "11px", color: "rgba(255,255,255,0.3)", marginTop: "3px", lineHeight: 1.5 }}>
-          A key lets Claude Desktop on one computer read your workflows, node types and models. It only works with
-          the extension, not for signing in, and you can revoke it at any time.
+          A key lets Claude Desktop on one computer read your workflows, node types and models, and, if you allow
+          it, edit your workflows. It only works with the extension, not for signing in, and you can revoke it at
+          any time.
         </div>
       </div>
 
@@ -1600,6 +1604,24 @@ function McpKeysCard() {
               {creating ? "Creating…" : "Create key"}
             </button>
           </div>
+
+          <label
+            style={{ display: "flex", alignItems: "flex-start", gap: "8px", cursor: "pointer", marginTop: "-4px" }}
+          >
+            <input
+              id="settings-mcp-key-edit"
+              type="checkbox"
+              checked={allowEdit}
+              onChange={(e) => setAllowEdit(e.target.checked)}
+              style={{ marginTop: "2px", accentColor: "#2DD4BF" }}
+            />
+            <span style={{ fontSize: "11px", lineHeight: 1.5, color: "rgba(255,255,255,0.55)" }}>
+              Allow editing workflows
+              <span style={{ color: "rgba(255,255,255,0.3)" }}>
+                {" "}(add, change, connect and delete nodes, create workflows). Generations that are running are never touched.
+              </span>
+            </span>
+          </label>
 
           {/* New key, shown once */}
           {newKey && (
@@ -1659,7 +1681,7 @@ function McpKeysCard() {
                       {" · "}{k.scopes.join(", ")}
                       {" · created "}{formatWhen(k.created_at)}
                       {" · last used "}{formatWhen(k.last_used_at)}
-                      {k.expires_at && Date.parse(k.expires_at) <= Date.now() && (
+                      {k.expires_at && Date.parse(k.expires_at) <= loadedAt && (
                         <span style={{ color: "rgba(248,113,113,0.8)" }}>{" · expired"}</span>
                       )}
                     </div>

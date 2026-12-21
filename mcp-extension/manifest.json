@@ -3,8 +3,8 @@
   "name": "heliosgen",
   "display_name": "HeliosGen",
   "version": "0.1.0",
-  "description": "Read your HeliosGen workflows, node types and models from Claude Desktop.",
-  "long_description": "Connects Claude Desktop on this computer to your HeliosGen account. Claude can list and read your workflows, see every node type with its inputs, outputs and settings, and look up the image and video models and their options. It only sees your own workflows, using a key you create for this computer and can revoke at any time in HeliosGen under Settings → MCP.",
+  "description": "Read and edit your HeliosGen workflows from Claude Desktop.",
+  "long_description": "Connects Claude Desktop on this computer to your HeliosGen account. Claude can list and read your workflows, see every node type with its inputs, outputs and settings, and look up the image and video models and their options. With a key that allows editing, Claude can also create workflows and add, change, connect and delete nodes; open HeliosGen tabs pick up the changes within seconds, and nodes with a generation running are never touched. It only sees your own workflows, using a key you create for this computer and can revoke at any time in HeliosGen under Settings → MCP.",
   "author": {
     "name": "HeliosGen"
   },
@@ -63,6 +63,14 @@
     {
       "name": "list_models",
       "description": "Image and video models and their options"
+    },
+    {
+      "name": "create_workflow",
+      "description": "Create an empty workflow (key must allow editing)"
+    },
+    {
+      "name": "edit_workflow",
+      "description": "Add, change, connect and delete nodes (key must allow editing)"
     }
   ]
 }

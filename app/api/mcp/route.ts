@@ -24,7 +24,9 @@ const INSTRUCTIONS =
   "HeliosGen is a node-based image and video generation app. Workflows are graphs of nodes " +
   "(text prompts, reference images and videos, image and video generators) joined by connections. " +
   "Use list_workflows and get_workflow to read the user's workflows, list_node_types to understand " +
-  "node inputs, outputs and settings, and list_models for the generation models and their options.";
+  "node inputs, outputs and settings, and list_models for the generation models and their options. " +
+  "If this key may edit, create_workflow and edit_workflow change workflows: read the workflow first and pass " +
+  "its version, and keep edits to what the user asked for.";
 
 type JsonRpcId = string | number | null;
 interface JsonRpcRequest { jsonrpc: "2.0"; id?: JsonRpcId; method: string; params?: Record<string, unknown> }
