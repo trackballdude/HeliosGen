@@ -4,6 +4,7 @@ import { IMAGE_MODELS, VIDEO_MODELS } from "@/lib/modelConfig";
 import { MODEL_GROUPS } from "@/lib/models";
 import { createClient } from "@/lib/supabase/client";
 import { useWorkflowStore } from "@/lib/store";
+import { requestWorkflowSync } from "@/lib/workflowSyncBus";
 import { PROVIDERS, ProviderId, loadModelProviders, saveModelProviders, getModelProvider } from "@/lib/providers";
 
 /* ─── Provider options (re-exported for backwards compat) ───────────────────── */
@@ -96,7 +97,7 @@ export function saveAzureTextModelName(name: string) {
 
 const IS_DEBUG = process.env.NEXT_PUBLIC_DEBUG === "true";
 
-type NavId = "api-keys" | "mcp" | "image-models" | "video-models" | "text-models" | "debug";
+type NavId = "api-keys" | "mcp" | "export" | "image-models" | "video-models" | "text-models" | "debug";
 
 const NAV_BASE: { id: NavId; label: string; icon: React.ReactNode }[] = [
   {
@@ -120,6 +121,17 @@ const NAV_BASE: { id: NavId; label: string; icon: React.ReactNode }[] = [
         <path d="M9 8V2" />
         <path d="M15 8V2" />
         <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+      </svg>
+    ),
+  },
+  {
+    id: "export",
+    label: "Export",
+    icon: (
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+        <path d="m7 10 5 5 5-5" />
+        <path d="M12 15V3" />
       </svg>
     ),
   },
@@ -1297,6 +1309,112 @@ function TextModelsPanel({
 const MCP_EXTENSION_URL  = "/downloads/heliosgen.mcpb";
 const MCP_EXTENSION_FILE = "heliosgen.mcpb";
 
+/* ─── Export panel ──────────────────────────────────────────────────────────── */
+
+function ExportPanel() {
+  const [state, setState] = useState<"idle" | "working" | "done" | "error">("idle");
+  const [message, setMessage] = useState("");
+
+  const runExport = async () => {
+    setState("working");
+    setMessage("");
+    try {
+      // Save any edit still waiting for autosave, so the file has the latest version.
+      requestWorkflowSync();
+      await new Promise((r) => setTimeout(r, 1500));
+
+      const headers: Record<string, string> = {};
+      if (process.env.NEXT_PUBLIC_GUEST_MODE !== "true") {
+        const { data: { session } } = await createClient().auth.getSession();
+        if (session?.access_token) headers["Authorization"] = `Bearer ${session.access_token}`;
+      }
+      const res = await fetch("/api/export-workflows", { headers, cache: "no-store" });
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        throw new Error((json as { error?: string }).error ?? `Export failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const count = (JSON.parse(await blob.text()) as { workflows?: unknown[] }).workflows?.length ?? 0;
+      const d = new Date();
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const filename = `heliosgen-export-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.json`;
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+
+      setState("done");
+      setMessage(`Downloaded ${filename} with ${count} workflow${count === 1 ? "" : "s"}.`);
+    } catch (e) {
+      setState("error");
+      setMessage(e instanceof Error ? e.message : "Export failed");
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "28px" }}>
+      <div>
+        <h2 style={{ fontSize: "17px", fontWeight: 600, color: "rgba(255,255,255,0.9)", margin: 0, lineHeight: 1.2 }}>
+          Export
+        </h2>
+        <p style={{ fontSize: "12px", color: "rgba(255,255,255,0.28)", marginTop: "6px", lineHeight: 1.5 }}>
+          Download all of your workflows as one file, to import them into Gen Studio.
+          It contains each workflow&apos;s nodes, connections and settings. Images and videos aren&apos;t included.
+        </p>
+      </div>
+
+      <div
+        style={{
+          display: "flex", alignItems: "center", gap: "12px",
+          padding: "16px",
+          background: "rgba(255,255,255,0.02)",
+          border: "1px solid rgba(255,255,255,0.08)",
+          borderRadius: "12px",
+        }}
+      >
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontSize: "13px", fontWeight: 600, color: "rgba(255,255,255,0.85)" }}>Export workflows</div>
+          <div
+            id="settings-export-status"
+            style={{
+              fontSize: "11px", marginTop: "3px", lineHeight: 1.4,
+              color: state === "error" ? "rgba(248,113,113,0.9)" : "rgba(255,255,255,0.35)",
+            }}
+          >
+            {message || "Only your own workflows. The file is named heliosgen-export-YYYY-MM-DD.json."}
+          </div>
+        </div>
+        <button
+          id="settings-export-button"
+          type="button"
+          onClick={runExport}
+          disabled={state === "working"}
+          style={{
+            display: "inline-flex", alignItems: "center", gap: "6px",
+            padding: "7px 14px", borderRadius: "7px", border: "none",
+            background: "rgba(255,255,255,0.1)", color: "rgba(255,255,255,0.85)",
+            fontSize: "12px", fontWeight: 500, whiteSpace: "nowrap",
+            cursor: state === "working" ? "default" : "pointer",
+            opacity: state === "working" ? 0.6 : 1,
+          }}
+        >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <path d="m7 10 5 5 5-5" />
+            <path d="M12 15V3" />
+          </svg>
+          {state === "working" ? "Exporting…" : "Export"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function McpPanel() {
   // Only offer the download once the packaged extension actually exists on the server.
   const [available, setAvailable] = useState<"checking" | "yes" | "no">("checking");
@@ -2090,6 +2208,7 @@ export default function SettingsModal({ onClose }: SettingsModalProps) {
               />
             )}
             {activeNav === "mcp" && <McpPanel />}
+            {activeNav === "export" && <ExportPanel />}
             {activeNav === "image-models" && (
               <ImageModelsPanel
                 providers={modelProviders}
