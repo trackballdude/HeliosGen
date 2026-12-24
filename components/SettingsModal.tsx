@@ -1,5 +1,6 @@
 "use client";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { IMAGE_MODELS, VIDEO_MODELS } from "@/lib/modelConfig";
 import { MODEL_GROUPS } from "@/lib/models";
 import { createClient } from "@/lib/supabase/client";
@@ -1311,28 +1312,102 @@ const MCP_EXTENSION_FILE = "heliosgen.mcpb";
 
 /* ─── Export panel ──────────────────────────────────────────────────────────── */
 
-function ExportPanel() {
-  const [state, setState] = useState<"idle" | "working" | "done" | "error">("idle");
-  const [message, setMessage] = useState("");
+type ExportListItem = { id: string; name: string; updated_at: string | null };
+
+async function exportAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (process.env.NEXT_PUBLIC_GUEST_MODE !== "true") {
+    const { data: { session } } = await createClient().auth.getSession();
+    if (session?.access_token) headers["Authorization"] = `Bearer ${session.access_token}`;
+  }
+  return headers;
+}
+
+async function errorText(res: Response, fallback: string) {
+  const json = await res.json().catch(() => ({}));
+  return (json as { error?: string }).error ?? `${fallback} (${res.status})`;
+}
+
+/** Save any edit still waiting for autosave, so the server has the latest version. */
+async function flushWorkflowEdits() {
+  requestWorkflowSync();
+  await new Promise((r) => setTimeout(r, 1500));
+}
+
+function formatUpdated(iso: string | null) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+function ExportPicker({ onClose, onExported }: { onClose: () => void; onExported: (msg: string) => void }) {
+  const [items, setItems]       = useState<ExportListItem[] | null>(null);
+  const [loadError, setLoadErr] = useState("");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [filter, setFilter]     = useState("");
+  const [busy, setBusy]         = useState(false);
+  const [exportError, setExpErr] = useState("");
+
+  // Load the list from the server (what will actually be exported).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        await flushWorkflowEdits();
+        const res = await fetch("/api/export-workflows?list=1", { headers: await exportAuthHeaders(), cache: "no-store" });
+        if (!res.ok) throw new Error(await errorText(res, "Couldn't load your workflows"));
+        const json = (await res.json()) as { workflows: ExportListItem[] };
+        if (!cancelled) setItems(json.workflows);
+      } catch (e) {
+        if (!cancelled) setLoadErr(e instanceof Error ? e.message : "Couldn't load your workflows");
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  // Escape closes only this dialog, not Settings behind it.
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      if (!busy) onClose();
+    };
+    window.addEventListener("keydown", handler, true);
+    return () => window.removeEventListener("keydown", handler, true);
+  }, [busy, onClose]);
+
+  const q = filter.trim().toLowerCase();
+  const visible = (items ?? []).filter((w) => !q || (w.name || "Untitled").toLowerCase().includes(q));
+  const allVisibleSelected = visible.length > 0 && visible.every((w) => selected.has(w.id));
+
+  const toggle = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+
+  const toggleAllVisible = () =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) visible.forEach((w) => next.delete(w.id));
+      else visible.forEach((w) => next.add(w.id));
+      return next;
+    });
 
   const runExport = async () => {
-    setState("working");
-    setMessage("");
+    if (selected.size === 0) return;
+    setBusy(true);
+    setExpErr("");
     try {
-      // Save any edit still waiting for autosave, so the file has the latest version.
-      requestWorkflowSync();
-      await new Promise((r) => setTimeout(r, 1500));
-
-      const headers: Record<string, string> = {};
-      if (process.env.NEXT_PUBLIC_GUEST_MODE !== "true") {
-        const { data: { session } } = await createClient().auth.getSession();
-        if (session?.access_token) headers["Authorization"] = `Bearer ${session.access_token}`;
-      }
-      const res = await fetch("/api/export-workflows", { headers, cache: "no-store" });
-      if (!res.ok) {
-        const json = await res.json().catch(() => ({}));
-        throw new Error((json as { error?: string }).error ?? `Export failed (${res.status})`);
-      }
+      await flushWorkflowEdits();
+      const res = await fetch("/api/export-workflows", {
+        method: "POST",
+        headers: { ...(await exportAuthHeaders()), "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [...selected] }),
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error(await errorText(res, "Export failed"));
       const blob = await res.blob();
       const count = (JSON.parse(await blob.text()) as { workflows?: unknown[] }).workflows?.length ?? 0;
       const d = new Date();
@@ -1348,13 +1423,169 @@ function ExportPanel() {
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
 
-      setState("done");
-      setMessage(`Downloaded ${filename} with ${count} workflow${count === 1 ? "" : "s"}.`);
+      onExported(`Downloaded ${filename} with ${count} workflow${count === 1 ? "" : "s"}.`);
     } catch (e) {
-      setState("error");
-      setMessage(e instanceof Error ? e.message : "Export failed");
+      setExpErr(e instanceof Error ? e.message : "Export failed");
+      setBusy(false);
     }
   };
+
+  const checkbox = (checked: boolean) => (
+    <span
+      aria-hidden
+      style={{
+        width: "15px", height: "15px", flexShrink: 0, borderRadius: "4px",
+        display: "inline-flex", alignItems: "center", justifyContent: "center",
+        border: checked ? "1px solid rgba(255,255,255,0.85)" : "1px solid rgba(255,255,255,0.25)",
+        background: checked ? "rgba(255,255,255,0.85)" : "transparent",
+      }}
+    >
+      {checked && (
+        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="#0a0b0e" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M20 6 9 17l-5-5" />
+        </svg>
+      )}
+    </span>
+  );
+
+  return createPortal(
+    <>
+      <div
+        onClick={() => { if (!busy) onClose(); }}
+        style={{ position: "fixed", inset: 0, zIndex: 10001, background: "rgba(0,0,0,0.5)" }}
+      />
+      <div
+        id="export-picker"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Choose workflows to export"
+        style={{
+          position: "fixed", left: "50%", top: "50%", transform: "translate(-50%, -50%)",
+          zIndex: 10002, width: "min(92vw, 460px)", maxHeight: "min(80vh, 560px)",
+          display: "flex", flexDirection: "column",
+          borderRadius: "14px", background: "rgba(14,15,19,0.99)",
+          border: "1px solid rgba(255,255,255,0.1)", boxShadow: "0 24px 64px rgba(0,0,0,0.6)",
+          color: "rgba(255,255,255,0.85)",
+        }}
+      >
+        <div style={{ padding: "18px 18px 12px" }}>
+          <div style={{ fontSize: "15px", fontWeight: 600 }}>Choose workflows to export</div>
+          <div style={{ fontSize: "11.5px", color: "rgba(255,255,255,0.35)", marginTop: "4px" }}>
+            Only your own workflows are listed. Images and videos aren&apos;t included.
+          </div>
+          {items && items.length > 6 && (
+            <input
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Search workflows"
+              style={{
+                width: "100%", marginTop: "12px", padding: "7px 10px", borderRadius: "7px",
+                border: "1px solid rgba(255,255,255,0.1)", background: "rgba(255,255,255,0.03)",
+                color: "rgba(255,255,255,0.85)", fontSize: "12.5px", outline: "none",
+              }}
+            />
+          )}
+        </div>
+
+        <div style={{ flex: 1, minHeight: "80px", overflowY: "auto", borderTop: "1px solid rgba(255,255,255,0.06)", borderBottom: "1px solid rgba(255,255,255,0.06)" }}>
+          {!items && !loadError && (
+            <div style={{ padding: "18px", fontSize: "12px", color: "rgba(255,255,255,0.4)" }}>Loading your workflows…</div>
+          )}
+          {loadError && (
+            <div style={{ padding: "18px", fontSize: "12px", color: "rgba(248,113,113,0.9)" }}>{loadError}</div>
+          )}
+          {items && items.length === 0 && (
+            <div style={{ padding: "18px", fontSize: "12px", color: "rgba(255,255,255,0.4)" }}>You don&apos;t have any saved workflows yet.</div>
+          )}
+          {items && items.length > 0 && (
+            <>
+              <button
+                type="button"
+                id="export-picker-select-all"
+                onClick={toggleAllVisible}
+                disabled={visible.length === 0}
+                style={{
+                  width: "100%", display: "flex", alignItems: "center", gap: "10px",
+                  padding: "9px 18px", border: "none", background: "transparent", cursor: "pointer",
+                  color: "rgba(255,255,255,0.55)", fontSize: "12px", textAlign: "left",
+                  borderBottom: "1px solid rgba(255,255,255,0.04)",
+                }}
+              >
+                {checkbox(allVisibleSelected)}
+                {q ? `Select all matching (${visible.length})` : `Select all (${items.length})`}
+              </button>
+              {visible.map((w) => (
+                <button
+                  key={w.id}
+                  type="button"
+                  role="checkbox"
+                  aria-checked={selected.has(w.id)}
+                  data-workflow-id={w.id}
+                  onClick={() => toggle(w.id)}
+                  style={{
+                    width: "100%", display: "flex", alignItems: "center", gap: "10px",
+                    padding: "9px 18px", border: "none", cursor: "pointer", textAlign: "left",
+                    background: selected.has(w.id) ? "rgba(255,255,255,0.04)" : "transparent",
+                    color: "rgba(255,255,255,0.85)", fontSize: "13px",
+                  }}
+                >
+                  {checkbox(selected.has(w.id))}
+                  <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {w.name || "Untitled"}
+                  </span>
+                  <span style={{ fontSize: "11px", color: "rgba(255,255,255,0.3)", whiteSpace: "nowrap" }}>
+                    {formatUpdated(w.updated_at)}
+                  </span>
+                </button>
+              ))}
+              {visible.length === 0 && (
+                <div style={{ padding: "14px 18px", fontSize: "12px", color: "rgba(255,255,255,0.4)" }}>No workflows match.</div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", padding: "12px 18px" }}>
+          <div style={{ flex: 1, minWidth: 0, fontSize: "11.5px", color: exportError ? "rgba(248,113,113,0.9)" : "rgba(255,255,255,0.4)" }}>
+            {exportError || `${selected.size} selected`}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            style={{
+              padding: "7px 12px", borderRadius: "7px", border: "1px solid rgba(255,255,255,0.1)",
+              background: "transparent", color: "rgba(255,255,255,0.7)", fontSize: "12px",
+              cursor: busy ? "default" : "pointer",
+            }}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            id="export-picker-export"
+            onClick={runExport}
+            disabled={busy || selected.size === 0}
+            style={{
+              padding: "7px 14px", borderRadius: "7px", border: "none",
+              background: "rgba(255,255,255,0.9)", color: "#0a0b0e", fontSize: "12px", fontWeight: 600,
+              cursor: busy || selected.size === 0 ? "default" : "pointer",
+              opacity: busy || selected.size === 0 ? 0.45 : 1, whiteSpace: "nowrap",
+            }}
+          >
+            {busy ? "Exporting…" : selected.size === 0 ? "Export" : `Export ${selected.size} workflow${selected.size === 1 ? "" : "s"}`}
+          </button>
+        </div>
+      </div>
+    </>,
+    document.body,
+  );
+}
+
+function ExportPanel() {
+  const [open, setOpen] = useState(false);
+  const [message, setMessage] = useState("");
+  const close = useCallback(() => setOpen(false), []);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "28px" }}>
@@ -1363,7 +1594,7 @@ function ExportPanel() {
           Export
         </h2>
         <p style={{ fontSize: "12px", color: "rgba(255,255,255,0.28)", marginTop: "6px", lineHeight: 1.5 }}>
-          Download all of your workflows as one file, to import them into Gen Studio.
+          Download the workflows you choose as one file, to import them into Gen Studio.
           It contains each workflow&apos;s nodes, connections and settings. Images and videos aren&apos;t included.
         </p>
       </div>
@@ -1381,26 +1612,20 @@ function ExportPanel() {
           <div style={{ fontSize: "13px", fontWeight: 600, color: "rgba(255,255,255,0.85)" }}>Export workflows</div>
           <div
             id="settings-export-status"
-            style={{
-              fontSize: "11px", marginTop: "3px", lineHeight: 1.4,
-              color: state === "error" ? "rgba(248,113,113,0.9)" : "rgba(255,255,255,0.35)",
-            }}
+            style={{ fontSize: "11px", marginTop: "3px", lineHeight: 1.4, color: "rgba(255,255,255,0.35)" }}
           >
-            {message || "Only your own workflows. The file is named heliosgen-export-YYYY-MM-DD.json."}
+            {message || "Pick which workflows to include. The file is named heliosgen-export-YYYY-MM-DD.json."}
           </div>
         </div>
         <button
           id="settings-export-button"
           type="button"
-          onClick={runExport}
-          disabled={state === "working"}
+          onClick={() => { setMessage(""); setOpen(true); }}
           style={{
             display: "inline-flex", alignItems: "center", gap: "6px",
             padding: "7px 14px", borderRadius: "7px", border: "none",
             background: "rgba(255,255,255,0.1)", color: "rgba(255,255,255,0.85)",
-            fontSize: "12px", fontWeight: 500, whiteSpace: "nowrap",
-            cursor: state === "working" ? "default" : "pointer",
-            opacity: state === "working" ? 0.6 : 1,
+            fontSize: "12px", fontWeight: 500, whiteSpace: "nowrap", cursor: "pointer",
           }}
         >
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1408,9 +1633,16 @@ function ExportPanel() {
             <path d="m7 10 5 5 5-5" />
             <path d="M12 15V3" />
           </svg>
-          {state === "working" ? "Exporting…" : "Export"}
+          Choose workflows…
         </button>
       </div>
+
+      {open && (
+        <ExportPicker
+          onClose={close}
+          onExported={(msg) => { setMessage(msg); setOpen(false); }}
+        />
+      )}
     </div>
   );
 }
